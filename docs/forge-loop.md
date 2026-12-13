@@ -2,7 +2,7 @@
 The existing Forge generate command is unchanged. Loop uses OpenCode with two or three independently authenticated providers, a SQLite checkpoint database, trusted check commands and cheap-first fallbacks. It is a local verification pilot, not a production deployment system yet.
 
 ## InstaBox rehearsal
-Use a dedicated disposable Standard machine or other isolated Linux environment with Node 24 LTS, Git and OpenCode installed. Do not run this with production credentials or privileged Docker sockets. OpenCode permissions must be configured to restrict tools; the prompt is not a security boundary. Keep the policy and state outside the agent checkout. Use provider-side spending limits and disable paid overages. Authenticate locally and run `opencode models` to discover valid model IDs. Install Forge skills into the OpenCode skills directory from the existing Forge repository; use only trusted skills and MCP servers.
+Use a dedicated disposable Standard machine or other isolated Linux environment with Node 24 LTS, Git and OpenCode installed. Do not run this with production credentials or privileged Docker sockets. OpenCode permissions must be configured to restrict tools; the prompt is not a security boundary. Keep the policy and state outside the agent checkout. Use provider-side spending limits and disable paid overages. Authenticate locally and run `opencode models` to discover valid model IDs. Install Forge skills with the Loop init command below; use only trusted skills and MCP servers.
 
 From cli/, install dependencies and build:
 ```sh
@@ -10,6 +10,8 @@ npm ci
 npm run build
 npm test
 node dist/index.js loop --help
+node dist/index.js loop init --workspace /path/to/disposable-checkout
+node dist/index.js loop doctor --workspace /path/to/disposable-checkout
 ```
 Create a trusted JSON config outside the target checkout. Replace example IDs with authenticated provider/model IDs. Set checks to actual trusted commands for the repository, not arbitrary commands supplied by the model. Example:
 ```json
@@ -32,4 +34,4 @@ node dist/index.js loop status
 ```
 The loop starts a fresh model session with the objective and concise feedback. On a quota/auth/provider error it records a provider cooldown and selects another eligible provider. If none is available it waits and rechecks after 15 minutes rather than discarding the objective. If the build and checks are complete but a review provider is unavailable, the loop persists that review checkpoint and resumes review without repeating the build. It does not loop endlessly on engineering failures: attempts are bounded. After a crash it blocks an in-flight goal for workspace reconciliation; queued work and provider cooldowns persist. One worker per state database. Retry an interrupted objective only after inspecting the workspace. Independent review uses OpenCode's plan agent with a different provider, not a security sandbox. Checks are executed locally and a successful result is verified-local, not a release.
 
-Remaining: automatic isolated workspace provisioning, full skill installation/config adapter, robust complete-session usage reconciliation, automatic recovery from interrupted model/review stages, webhooks/scheduler wake-up for InstaBox, GitHub delivery, GroundControl MCP release and post-deployment acceptance, and real authenticated integration tests. No production mutations in this pilot.
+Remaining: automatic isolated workspace provisioning, MCP configuration adapter, robust complete-session usage reconciliation, automatic recovery from interrupted model/review stages, webhooks/scheduler wake-up for InstaBox, GitHub delivery, GroundControl MCP release and post-deployment acceptance, and real authenticated integration tests. No production mutations in this pilot.
