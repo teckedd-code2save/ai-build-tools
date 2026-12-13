@@ -3,10 +3,13 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { ALL_SKILLS } from "../constants.js";
 import { installSkills } from "../setup/skill-writer.js";
+import { launchTui } from "../loop/tui.js";
 import { Store, submit, advance, run } from "../loop/core.js";
 
 export function registerLoopCommand(program:Command){
   const loop=program.command("loop").description("Persistent personal engineering loop (experimental)");
+  loop.action(()=>launchTui());
+  loop.command("tui").option("--workspace <path>","Authorized checkout").option("--config <path>","Trusted policy").action((o:{workspace?:string;config?:string})=>launchTui(o));
   loop.command("init").requiredOption("--workspace <path>","Authorized checkout").action(async(o:{workspace:string})=>{
     const workspace=realpathSync(o.workspace);
     const target=join(workspace,".opencode","skills");

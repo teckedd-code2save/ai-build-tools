@@ -13,6 +13,8 @@ node dist/index.js loop --help
 node dist/index.js loop init --workspace /path/to/disposable-checkout
 node dist/index.js loop doctor --workspace /path/to/disposable-checkout
 ```
+The interactive console is available with `node dist/index.js loop` or `node dist/index.js loop tui --workspace /path/to/disposable-checkout --config /path/to/trusted-policy.json`. Press **n** to enter an objective and automatically start the worker; use arrow keys to inspect activity, **w** and **p** to select the authorized workspace and trusted policy, and **q** to exit without stopping the worker. The console reports observed/reserved costs and provider cooldowns. On InstaBox keep `FORGE_LOOP_HOME` on persistent storage (for example `/data/forge-loop/state`). The worker is detached but does not survive a machine shutdown; start it again after resuming the box. The console requires a real terminal, does not configure provider credentials, and does not enable delivery. Review the isolated workspace and policy before submitting work.
+
 Create a trusted JSON config outside the target checkout. Replace example IDs with authenticated provider/model IDs. Set checks to actual trusted commands for the repository, not arbitrary commands supplied by the model. Example:
 ```json
 {
