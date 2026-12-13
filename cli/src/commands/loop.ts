@@ -25,8 +25,10 @@ export function registerLoopCommand(program:Command){
     const s=new Store();console.log(JSON.stringify(submit(s,objective,o.workspace,o.config),null,2));
   });
   loop.command("status").action(()=>{console.log(JSON.stringify(new Store().list(),null,2));});
+  loop.command("usage").action(()=>{const s=new Store();try{console.log(JSON.stringify(s.usage(),null,2));}finally{s.db.close();}});
+  loop.command("history <id>").action((id:string)=>{const s=new Store();try{console.log(JSON.stringify(s.history(id),null,2));}finally{s.db.close();}});
   loop.command("retry <id>").action((id:string)=>{
-    const s=new Store();s.claim();try{const g=s.get(id);if(g.status==="verified-local")throw new Error("Already verified.");g.status="queued";g.nextAt=0;s.put(g);}finally{s.release();}
+    const s=new Store();s.claim();try{const g=s.get(id);if(["verified-local","verified-pilot"].includes(g.status))throw new Error("Already verified.");g.status="queued";g.nextAt=0;s.put(g);}finally{s.release();}
   });
   loop.command("start").option("--once","Process one eligible objective").action(async(o:{once?:boolean})=>{
     const s=new Store();s.claim();let stopping=false;

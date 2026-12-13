@@ -31,7 +31,13 @@ Zero reserve is only appropriate for confirmed subscription-only access without 
 node dist/index.js loop run "Fix a small reproducible bug" --workspace /path/to/disposable-checkout --config /path/to/trusted-policy.json
 node dist/index.js loop start
 node dist/index.js loop status
+node dist/index.js loop usage
+# inspect the event ledger for an objective
+node dist/index.js loop history <objective-id>
 ```
 The loop starts a fresh model session with the objective and concise feedback. On a quota/auth/provider error it records a provider cooldown and selects another eligible provider. If none is available it waits and rechecks after 15 minutes rather than discarding the objective. If the build and checks are complete but a review provider is unavailable, the loop persists that review checkpoint and resumes review without repeating the build. It does not loop endlessly on engineering failures: attempts are bounded. After a crash it blocks an in-flight goal for workspace reconciliation; queued work and provider cooldowns persist. One worker per state database. Retry an interrupted objective only after inspecting the workspace. Independent review uses OpenCode's plan agent with a different provider, not a security sandbox. Checks are executed locally and a successful result is verified-local, not a release.
+
+### First-provider rehearsal
+If only DeepSeek is authenticated, explicitly set `"singleProviderPilot": true` and configure one model with both roles. This only enables a disposable local rehearsal: the review runs in a separate session but may use the same provider, and completion is labeled `verified-pilot`, not `verified-local` or a release. Remove that flag and configure two or three providers for regular cross-provider evaluation. A pilot does not authorize new purchases or a production deployment. `loop usage` shows reservations/observations and the number of invocations with unknown reported cost; `loop history` shows the durable objective event ledger.
 
 Remaining: automatic isolated workspace provisioning, MCP configuration adapter, robust complete-session usage reconciliation, automatic recovery from interrupted model/review stages, webhooks/scheduler wake-up for InstaBox, GitHub delivery, GroundControl MCP release and post-deployment acceptance, and real authenticated integration tests. No production mutations in this pilot.
