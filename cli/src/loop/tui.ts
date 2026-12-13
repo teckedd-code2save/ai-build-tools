@@ -54,11 +54,14 @@ export function renderDashboard(d:Dashboard,width=80,height=24):string {
   }
   const waiting=Object.entries(d.usage.providerCooldowns).filter(([,until])=>until>Date.now()).map(([name])=>name);
   if(waiting.length)line("Provider cooldown: "+waiting.join(", "));
-  rule();
-  line(d.notice);
-  line(d.field?d.field.label+": "+d.field.value+"▌":"n New goal  ↑/↓ Select  w Workspace  p Policy");
-  line(d.field?"Enter confirm · Esc cancel":"s Start worker  r Refresh  q Exit (worker stays active)");
-  return lines.slice(0,Math.max(1,height-1)).join("\n");
+  const footer=[
+    "─".repeat(cols),
+    clip(d.notice,cols),
+    clip(d.field?d.field.label+": "+d.field.value.slice(-Math.max(10,cols-d.field.label.length-4))+"▌":"n New goal  ↑/↓ Select  w Workspace  p Policy",cols),
+    clip(d.field?"Enter confirm · Esc cancel":"s Start worker  r Refresh  q Exit (worker stays active)",cols)
+  ];
+  const available=Math.max(0,height-1-footer.length);
+  return [...lines.slice(0,available),...footer].slice(-Math.max(1,height-1)).join("\n");
 }
 function workerActive(s:Store):boolean{
   const row=s.db.prepare("SELECT pid FROM worker WHERE id=1").get();
@@ -125,6 +128,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
   await new Promise<void>((done)=>{
     const finish=()=>{
       if(closed)return;
+      if(busy){notice="Finishing workspace preparation before exit.";draw();return;}
       closed=true;clearInterval(timer);
       input.off("keypress",keypress);output.off("resize",draw);
       process.off("SIGTERM",finish);process.off("SIGINT",finish);
