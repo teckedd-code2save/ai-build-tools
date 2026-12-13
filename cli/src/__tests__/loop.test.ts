@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { candidates, unavailable, parseEvents, Store } from "../loop/core.js";
+import { candidates, unavailable, parseEvents, Store, advance, type Goal } from "../loop/core.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,5 +19,39 @@ describe("Forge Loop routing",()=>{
       const s=new Store(dir);s.cool("deepseek/flash");s.db.close();
       const t=new Store(dir);expect(t.cooldowns().deepseek).toBeGreaterThan(Date.now());t.db.close();
     }finally{rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+describe("Forge Loop execution failover",()=>{
+  it("switches away from an exhausted provider and preserves completed build when review is unavailable",async()=>{
+    const dir=mkdtempSync(join(tmpdir(),"forge-loop-"));
+    const s=new Store(dir);
+    try{
+      const g:Goal={id:"objective",objective:"fix bug",workspace:dir,config:{models,monthlyUsd:5,objectiveUsd:1,maxAttempts:1,timeoutMs:1000,checks:[["test-command"]]},status:"queued",attempts:0,feedback:"prior evidence",nextAt:0,created:Date.now()};
+      s.put(g);
+      const calls:string[]=[];
+      const ok=(text:string)=>({code:0,timedOut:false,output:JSON.stringify({type:"text",part:{text}})});
+      const quota={code:1,timedOut:false,output:JSON.stringify({type:"error",error:"429 quota exhausted"})};
+      await advance(s,g,async(cmd,args)=>{
+        if(cmd==="test-command")return ok("pass");
+        const model=args[args.indexOf("--model")+1];calls.push(model);
+        if(model==="google/flash")return ok("implemented");
+        return quota;
+      });
+      expect(g.status).toBe("waiting-provider");
+      expect(g.attempts).toBe(1);
+      expect(g.feedback).toBe("prior evidence");
+      expect(g.review?.builder).toBe("google");
+      expect(calls).toEqual(["deepseek/flash","google/flash","openai/coding"]);
+      s.db.prepare("DELETE FROM cooldown").run();
+      const saved=s.get(g.id);saved.nextAt=0;
+      await advance(s,saved,async(cmd,args)=>{
+        expect(cmd).toBe("opencode");
+        expect(args[args.indexOf("--agent")+1]).toBe("plan");
+        return ok(JSON.stringify({pass:true,feedback:"verified"}));
+      });
+      expect(saved.status).toBe("verified-local");
+      expect(saved.attempts).toBe(1);
+    }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
   });
 });
