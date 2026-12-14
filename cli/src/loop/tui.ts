@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync,
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
-import { Store, submit, submitAnswer, validateConfig, run } from "./core.js";
+import { Store, submit, submitAnswer, validateConfig, run, type Model } from "./core.js";
 import { prepareRepository, validRepository } from "./delivery.js";
 import { ALL_SKILLS } from "../constants.js";
 import { installSkills } from "../setup/skill-writer.js";
@@ -110,7 +110,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     const flash=ids.find(s=>/flash/i.test(s)),pro=ids.find(s=>/pro/i.test(s));
     if(!flash&&!pro&&!ids.length)throw new Error("No DeepSeek models discovered. Authenticate in OpenCode first.");
     const worker=flash??pro??ids[0];
-    const configured=pro&&pro!==worker?[{id:worker,reserveUsd:0.03,roles:["build"]},{id:pro,reserveUsd:0.08,roles:["review"]}]:[{id:worker,reserveUsd:0.08,roles:["build","review"]}];
+    const configured:Model[]=pro&&pro!==worker?[{id:worker,reserveUsd:0.03,roles:["build"]},{id:pro,reserveUsd:0.08,roles:["review"]}]:[{id:worker,reserveUsd:0.08,roles:["build","review"]}];
     const config=validateConfig({singleProviderPilot:true,models:configured,monthlyUsd:5,objectiveUsd:0.25,maxAttempts:2,timeoutMs:300000,checks:["typecheck","lint","test"].map(s=>["npm","--prefix","cli","run",s])});
     mkdirSync(resolve(policy,".."),{recursive:true,mode:0o700});
     writeFileSync(policy,JSON.stringify(config,null,2)+"\n",{flag:"wx",mode:0o600});
