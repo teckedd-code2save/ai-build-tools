@@ -26,7 +26,7 @@ function printBanner(): void {
 
 const program = new Command();
 
-printBanner();
+if(process.argv[2]!=="loop")printBanner();
 
 program
   .name("forge")
