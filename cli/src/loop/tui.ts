@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
 import { Store, submit, submitAnswer, validateConfig, run } from "./core.js";
+import { prepareRepository, validRepository } from "./delivery.js";
 import { ALL_SKILLS } from "../constants.js";
 import { installSkills } from "../setup/skill-writer.js";
 
@@ -17,6 +18,8 @@ export const helpText=[
   "/workspace [path]    View or select an isolated checkout",
   "/policy [path]       View or select a trusted policy",
   "/setup               Discover DeepSeek models",
+  "/repo [owner/name]   Select GitHub delivery repository",
+  "/connect             Inspect GitHub and MCP connections",
   "/goal <objective>    Submit engineering work",
   "/ask <question>      Ask the model directly",
   "/result [id]         Read a saved response",
@@ -53,6 +56,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
   const store=new Store(home);
   let workspace=workspaceRoot(options.workspace??process.cwd());
   let policy=resolve(options.config??process.env.FORGE_LOOP_POLICY??join(home,"policy.json"));
+  let repository=process.env.FORGE_LOOP_REPO??"";
   let startingUntil=0,closed=false,busy=false;
   const seen=new Map<string,number>();
   for(const g of store.list())seen.set(g.id,store.history(g.id).length);
@@ -112,21 +116,34 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     if(!text.trim())throw new Error("Enter an objective.");
     if(!existsSync(policy))await setupPilot();
     loadPolicy();
-    const root=workspaceRoot(workspace);
-    if(process.argv[1]&&realpathSync(process.argv[1]).startsWith(root+"/"))throw new Error("Choose an isolated target checkout using /workspace. Do not edit the running supervisor.");
+    let root=workspaceRoot(workspace);
+    let target;
+    if(repository){
+      say("Preparing isolated GitHub branch for "+repository+"...");
+      const prepared=await prepareRepository(repository,home);
+      root=prepared.workspace;target=prepared.target;
+      if(existsSync(join(root,"cli","package-lock.json"))){
+        const installed=await run("npm",["--prefix","cli","ci"],root,300000);
+        if(installed.code!==0||installed.timedOut)throw new Error("Repository dependencies failed to install.");
+      }
+    }else if(process.argv[1]&&realpathSync(process.argv[1]).startsWith(root+"/"))throw new Error("Select /repo owner/name for delivery or /workspace for an isolated local checkout.");
+    const cfg=loadPolicy();
+    if(cfg.checks.some(c=>c.includes("cli"))&&!existsSync(join(root,"cli","package.json")))throw new Error("Select a trusted policy with checks for this repository using /policy.");
     await installSkills([...ALL_SKILLS],join(root,".opencode","skills"));
-    const g=submit(store,text,root,policy);say("Queued "+short(g.id)+": "+g.objective);startWorker();
+    const g=submit(store,text,root,policy,target?{delivery:target}:{});say("Queued "+short(g.id)+": "+g.objective);startWorker();
   }
   async function handle(input:string){
     const item=parseInput(input);if(!item)return;
     const a=item.argument;
     if(item.kind==="objective"){if(isEngineeringRequest(a))await engineering(a);else await ask(a);return;}
     switch(item.name){
+      case "repo": if(a){if(a==="none")repository="";else{if(!validRepository(a))throw new Error("Use /repo owner/repository.");repository=a;}}say(repository?"GitHub delivery: "+repository+" (PR and CI only)":"Local execution; no GitHub repository selected.");break;
+      case "connect": {for(const [command,args,label] of [["gh",["auth","status"],"GitHub"],["opencode",["mcp","list"],"OpenCode MCP (GroundControl, Vercel, other tools)"]] as [string,string[],string][]){try{const r=await run(command,args,home,15000);say(label+": "+(r.code===0&&!r.timedOut?"command succeeded":"not connected or check failed"));if(command==="opencode"&&r.code===0)say(...r.output.split("\n").slice(0,30));}catch{say(label+": CLI unavailable");}}break;}
       case "goal": await engineering(a);break;
       case "ask": await ask(a);break;
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
       case "help": say(...helpText.split("\n"));break;
-      case "status": {const goals=store.list();say("Worker: "+(workerActive(store)?"running":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective):["No objectives."]));break;}
+      case "status": {const goals=store.list();say("Worker: "+(workerActive(store)?"running":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective+(g.delivery?.pr?"  "+g.delivery.pr:"")):["No objectives."]));break;}
       case "history": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.slice(0,1);if(matches.length!==1)throw new Error("Select an unambiguous objective ID using /status.");say(...store.history(matches[0].id).slice(-30).map(e=>new Date(Number(e.at)).toISOString().slice(11,19)+"  "+String(e.kind)+"  "+String(e.detail)));break;}
       case "usage": say(...formatUsage(store.usage()));break;
       case "models": say(...loadPolicy().models.map(m=>m.id+"  "+m.roles.join(", ")),...Object.entries(store.cooldowns()).filter(([,v])=>v>Date.now()).map(([p,v])=>p+" cooldown until "+new Date(v).toISOString()));break;

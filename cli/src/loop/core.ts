@@ -4,10 +4,11 @@ import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { deliverRepository, observeCI, type RepositoryTarget } from "./delivery.js";
 
 export type Model = { id: string; reserveUsd: number; roles: ("build" | "review")[] };
 export type Config = { models: Model[]; monthlyUsd: number; objectiveUsd: number; maxAttempts: number; timeoutMs: number; checks: string[][]; singleProviderPilot?: boolean };
-export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; review?: { builder: string; checks: string[] } };
+export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; delivery?: RepositoryTarget; review?: { builder: string; checks: string[] } };
 export type RunResult = { code: number; output: string; timedOut: boolean };
 export const provider = (id: string) => id.split("/")[0];
 export function unavailable(message: string): boolean {
@@ -97,14 +98,14 @@ export class Store {
   }
   release(){this.db.prepare("DELETE FROM worker WHERE pid=?").run(process.pid);}
 }
-export function submit(store:Store,objective:string,workspace:string,configPath:string):Goal {
+export function submit(store:Store,objective:string,workspace:string,configPath:string, extras:Partial<Pick<Goal,"mode"|"delivery">>={}):Goal {
   if(!objective.trim())throw new Error("Objective required.");
   const config=validateConfig(JSON.parse(readFileSync(resolve(configPath),"utf8")));
-  const g:Goal={id:randomUUID(),objective,workspace:realpathSync(workspace),config,status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now()};
+  const g:Goal={id:randomUUID(),objective,workspace:realpathSync(workspace),config,status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),...extras};
   store.put(g);return g;
 }
 export function submitAnswer(store:Store,objective:string,workspace:string,configPath:string):Goal {
-  const g=submit(store,objective,workspace,configPath);g.mode="answer";store.put(g);return g;
+  return submit(store,objective,workspace,configPath,{mode:"answer"});
 }
 type Outcome={kind:"ok"|"wait"|"budget"|"failed";text:string;model?:Model};
 async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude?:string, runner: typeof run = run):Promise<Outcome>{
@@ -134,6 +135,15 @@ function pause(s:Store,g:Goal,result:Outcome){
   g.nextAt=result.kind==="wait"?Date.now()+15*60_000:0;s.put(g);s.event(g,g.status,result.text);
 }
 export async function advance(s:Store,g:Goal,runner: typeof run = run):Promise<Goal>{
+  if(g.status==="waiting-ci"&&g.nextAt<=Date.now()&&g.delivery){
+    try{
+      const ci=await observeCI(g.delivery,g.workspace,runner);
+      g.status=ci==="passed"?"pr-verified":ci==="failed"?"blocked-ci":"waiting-ci";
+      g.nextAt=Date.now()+30000;s.put(g);
+      if(ci!=="pending")s.event(g,g.status,g.delivery.pr??"");
+    }catch(e){g.status="blocked";s.put(g);s.event(g,"delivery-blocked",String(e));}
+    return g;
+  }
   if(g.status==="running"){g.status="blocked";s.event(g,"interrupted","Reconcile workspace before retrying.");s.put(g);return g;}
   if(!["queued","waiting-provider"].includes(g.status)||g.nextAt>Date.now())return g;
   if(!g.review&&g.attempts>=g.config.maxAttempts){g.status="blocked";g.feedback="Repair limit reached.";s.put(g);return g;}
@@ -163,5 +173,13 @@ export async function advance(s:Store,g:Goal,runner: typeof run = run):Promise<G
   try{decision=JSON.parse(review.text.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/g,""));}catch{decision={pass:false,feedback:"Invalid reviewer response"};}
   g.feedback=checks.join("\n")+"\n"+String(decision.feedback??"").slice(0,3000);
   delete g.review;
-  g.status=decision.pass===true?(g.config.singleProviderPilot===true?"verified-pilot":"verified-local"):"queued";s.put(g);s.event(g,g.status,checks.join("; "));return g;
+  g.status=decision.pass===true?(g.config.singleProviderPilot===true?"verified-pilot":"verified-local"):"queued";s.put(g);s.event(g,g.status,checks.join("; "));
+  if(decision.pass===true&&g.delivery){
+    g.status="delivering";s.put(g);
+    try{
+      g.delivery=await deliverRepository(g.delivery,g.workspace,g.objective,runner);
+      g.status="waiting-ci";g.nextAt=Date.now()+30000;s.put(g);s.event(g,"pr-created",g.delivery.pr??"");
+    }catch(e){g.status="blocked";s.put(g);s.event(g,"delivery-blocked",String(e));}
+  }
+  return g;
 }

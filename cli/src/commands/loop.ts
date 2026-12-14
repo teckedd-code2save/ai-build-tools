@@ -37,7 +37,7 @@ export function registerLoopCommand(program:Command){
     const s=new Store();s.claim();let stopping=false;
     const stop=()=>{stopping=true;};process.on("SIGINT",stop);process.on("SIGTERM",stop);
     try{do{
-      const g=s.list().find(g=>g.status==="running"||(["queued","waiting-provider"].includes(g.status)&&g.nextAt<=Date.now()));
+      const g=s.list().find(g=>g.status==="running"||(["queued","waiting-provider","waiting-ci"].includes(g.status)&&g.nextAt<=Date.now()));
       if(g){try{await advance(s,g);}catch(e){g.status="blocked";g.feedback=String(e);s.put(g);}console.log(g.id,g.status);}
       if(!o.once&&!stopping&&!g)await new Promise(r=>setTimeout(r,5000));
     }while(!o.once&&!stopping);}finally{process.removeListener("SIGINT",stop);process.removeListener("SIGTERM",stop);s.release();}
