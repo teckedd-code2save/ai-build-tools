@@ -34,6 +34,24 @@ async function workspace(f: Awaited<ReturnType<typeof fixture>>) {
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
 
 describe("CLI entry point", () => {
+  it("installs Forge skill packages for OpenCode without changing existing configuration", async () => {
+    const f=await fixture();
+    const config=join(f.cwd,"opencode.json");
+    await writeFile(config,'{"model":"example/model"}');
+    const r=run(f,["loop","init","--workspace",f.cwd]);
+    expect(r.code).toBe(0);
+    expect(r.output).toContain("Installed 8 Forge skills");
+    expect(await readFile(join(f.cwd,".opencode/skills/forge/references/groundcontrol.md"),"utf-8")).toContain("deployment.create_options");
+    expect(await readFile(config,"utf-8")).toBe('{"model":"example/model"}');
+  });
+  it("detects an installed OpenCode CLI without claiming a provider connection", async () => {
+    const f=await fixture();
+    await fake(f.bin,"opencode",'console.log("fixture-version")');
+    const r=run(f,["loop","doctor","--workspace",f.cwd]);
+    expect(r.code).toBe(0);
+    expect(r.output).toContain("fixture-version");
+    expect(r.output).toContain("require separate live checks");
+  });
   it("installs full skills and heals a partial older installation without deleting local additions", async () => {
     const f = await fixture();
     expect(run(f, setup).code).toBe(0);

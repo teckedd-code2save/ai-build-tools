@@ -1,0 +1,45 @@
+import { Command } from "commander";
+import { realpathSync } from "node:fs";
+import { join } from "node:path";
+import { ALL_SKILLS } from "../constants.js";
+import { installSkills } from "../setup/skill-writer.js";
+import { launchTui } from "../loop/tui.js";
+import { Store, submit, advance, run } from "../loop/core.js";
+
+export function registerLoopCommand(program:Command){
+  const loop=program.command("loop").description("Persistent personal engineering loop (experimental)");
+  loop.action(()=>launchTui());
+  loop.command("tui").option("--workspace <path>","Authorized checkout").option("--config <path>","Trusted policy").action((o:{workspace?:string;config?:string})=>launchTui(o));
+  loop.command("init").requiredOption("--workspace <path>","Authorized checkout").action(async(o:{workspace:string})=>{
+    const workspace=realpathSync(o.workspace);
+    const target=join(workspace,".opencode","skills");
+    const installed=await installSkills([...ALL_SKILLS],target);
+    console.log("Installed "+installed.length+" Forge skills in "+target);
+    console.log("Configure OpenCode permissions and provider authentication separately; no live connection verified.");
+  });
+  loop.command("doctor").requiredOption("--workspace <path>").action(async(o:{workspace:string})=>{
+    const workspace=realpathSync(o.workspace);
+    const version=await run("opencode",["--version"],workspace,15000);
+    if(version.code!==0||version.timedOut)throw new Error("OpenCode version check failed.");
+    console.log("OpenCode CLI detected: "+version.output.trim().slice(0,120));
+    console.log("Provider authentication, budget controls and MCP access require separate live checks.");
+  });
+  loop.command("run <objective>").requiredOption("--workspace <path>","Authorized isolated checkout").requiredOption("--config <path>","Trusted JSON policy outside checkout").action((objective:string,o:{workspace:string;config:string})=>{
+    const s=new Store();console.log(JSON.stringify(submit(s,objective,o.workspace,o.config),null,2));
+  });
+  loop.command("status").action(()=>{console.log(JSON.stringify(new Store().list(),null,2));});
+  loop.command("usage").action(()=>{const s=new Store();try{console.log(JSON.stringify(s.usage(),null,2));}finally{s.db.close();}});
+  loop.command("history <id>").action((id:string)=>{const s=new Store();try{console.log(JSON.stringify(s.history(id),null,2));}finally{s.db.close();}});
+  loop.command("retry <id>").action((id:string)=>{
+    const s=new Store();s.claim();try{const g=s.get(id);if(["verified-local","verified-pilot"].includes(g.status))throw new Error("Already verified.");g.status="queued";g.nextAt=0;s.put(g);}finally{s.release();}
+  });
+  loop.command("start").option("--once","Process one eligible objective").action(async(o:{once?:boolean})=>{
+    const s=new Store();s.claim();let stopping=false;
+    const stop=()=>{stopping=true;};process.on("SIGINT",stop);process.on("SIGTERM",stop);
+    try{do{
+      const g=s.list().find(g=>g.status==="running"||(["queued","waiting-provider"].includes(g.status)&&g.nextAt<=Date.now()));
+      if(g){try{await advance(s,g);}catch(e){g.status="blocked";g.feedback=String(e);s.put(g);}console.log(g.id,g.status);}
+      if(!o.once&&!stopping&&!g)await new Promise(r=>setTimeout(r,5000));
+    }while(!o.once&&!stopping);}finally{process.removeListener("SIGINT",stop);process.removeListener("SIGTERM",stop);s.release();}
+  });
+}

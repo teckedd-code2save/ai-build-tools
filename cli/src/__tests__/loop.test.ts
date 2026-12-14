@@ -1,0 +1,79 @@
+import { describe, it, expect } from "vitest";
+import { candidates, unavailable, parseEvents, Store, advance, type Goal, validateConfig } from "../loop/core.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const models=[{id:"deepseek/flash",reserveUsd:0.02,roles:["build","review"] as ("build"|"review")[]},{id:"google/flash",reserveUsd:0.02,roles:["build","review"] as ("build"|"review")[]},{id:"openai/coding",reserveUsd:0,roles:["build","review"] as ("build"|"review")[]}];
+describe("Forge Loop routing",()=>{
+  it("skips exhausted providers while preserving other providers",()=>{
+    expect(unavailable("API 429 subscription quota exhausted")).toBe(true);
+    expect(candidates(models,"build",{deepseek:200},100).map(x=>x.id)).toEqual(["google/flash","openai/coding"]);
+    expect(candidates(models,"build",{deepseek:200},300)).toEqual(models);
+  });
+  it("uses an independent review provider",()=>expect(candidates(models,"review",{},100,"deepseek")).toEqual(models.slice(1)));
+  it("does not treat ordinary test failures as provider failures",()=>expect(unavailable("assertion failed")).toBe(false));
+  it("does not invent missing cost",()=>expect(parseEvents('{"type":"text","part":{"text":"done"}}').accounted).toBe(false));
+  it("persists a reservation and cooldown across reopen",()=>{
+    const dir=mkdtempSync(join(tmpdir(),"forge-loop-"));
+    try{
+      const s=new Store(dir);s.cool("deepseek/flash");s.db.close();
+      const t=new Store(dir);expect(t.cooldowns().deepseek).toBeGreaterThan(Date.now());t.db.close();
+    }finally{rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+describe("Forge Loop execution failover",()=>{
+  it("switches away from an exhausted provider and preserves completed build when review is unavailable",async()=>{
+    const dir=mkdtempSync(join(tmpdir(),"forge-loop-"));
+    const s=new Store(dir);
+    try{
+      const g:Goal={id:"objective",objective:"fix bug",workspace:dir,config:{models,monthlyUsd:5,objectiveUsd:1,maxAttempts:1,timeoutMs:1000,checks:[["test-command"]]},status:"queued",attempts:0,feedback:"prior evidence",nextAt:0,created:Date.now()};
+      s.put(g);
+      const calls:string[]=[];
+      const ok=(text:string)=>({code:0,timedOut:false,output:JSON.stringify({type:"text",part:{text}})});
+      const quota={code:1,timedOut:false,output:JSON.stringify({type:"error",error:"429 quota exhausted"})};
+      await advance(s,g,async(cmd,args)=>{
+        if(cmd==="test-command")return ok("pass");
+        const model=args[args.indexOf("--model")+1];calls.push(model);
+        if(model==="google/flash")return ok("implemented");
+        return quota;
+      });
+      expect(g.status).toBe("waiting-provider");
+      expect(g.attempts).toBe(1);
+      expect(g.feedback).toBe("prior evidence");
+      expect(g.review?.builder).toBe("google");
+      expect(calls).toEqual(["deepseek/flash","google/flash","openai/coding"]);
+      s.db.prepare("DELETE FROM cooldown").run();
+      const saved=s.get(g.id);saved.nextAt=0;
+      await advance(s,saved,async(cmd,args)=>{
+        expect(cmd).toBe("opencode");
+        expect(args[args.indexOf("--agent")+1]).toBe("plan");
+        return ok(JSON.stringify({pass:true,feedback:"verified"}));
+      });
+      expect(saved.status).toBe("verified-local");
+      expect(saved.attempts).toBe(1);
+    }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+describe("single provider rehearsal",()=>{
+  it("requires explicit opt-in and does not label same-provider review as production-ready",async()=>{
+    const dir=mkdtempSync(join(tmpdir(),"forge-loop-pilot-"));
+    const s=new Store(dir);
+    try{
+      const config={models:[models[0]],monthlyUsd:5,objectiveUsd:1,maxAttempts:1,timeoutMs:1000,checks:[["test-command"]]};
+      expect(()=>validateConfig(config)).toThrow();
+      const pilot=validateConfig({...config,singleProviderPilot:true});
+      const g:Goal={id:"pilot",objective:"rehearse",workspace:dir,config:pilot,status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now()};
+      s.put(g);
+      await advance(s,g,async(cmd,args)=>{
+        const text=cmd==="test-command"?"pass":args.includes("plan")?JSON.stringify({pass:true,feedback:"rehearsed"}):"implemented";
+        return {code:0,timedOut:false,output:JSON.stringify({type:"text",part:{text}})};
+      });
+      expect(g.status).toBe("verified-pilot");
+      expect(s.usage().goals[0].calls).toBe(2);
+      expect(s.usage().goals[0].unknownCalls).toBe(2);
+      expect(s.history(g.id).some(e=>e.kind==="verified-pilot")).toBe(true);
+    }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
+  });
+});

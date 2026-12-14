@@ -1,0 +1,45 @@
+# Forge Loop V1 (experimental)
+The existing Forge generate command is unchanged. Loop uses OpenCode with two or three independently authenticated providers, a SQLite checkpoint database, trusted check commands and cheap-first fallbacks. It is a local verification pilot, not a production deployment system yet.
+
+## InstaBox rehearsal
+Use a dedicated disposable Standard machine or other isolated Linux environment with Node 24 LTS, Git and OpenCode installed. Do not run this with production credentials or privileged Docker sockets. OpenCode permissions must be configured to restrict tools; the prompt is not a security boundary. Keep the policy and state outside the agent checkout. Use provider-side spending limits and disable paid overages. Authenticate locally and run `opencode models` to discover valid model IDs. Install Forge skills with the Loop init command below; use only trusted skills and MCP servers.
+
+From cli/, install dependencies and build:
+```sh
+npm ci
+npm run build
+npm test
+node dist/index.js loop --help
+node dist/index.js loop init --workspace /path/to/disposable-checkout
+node dist/index.js loop doctor --workspace /path/to/disposable-checkout
+```
+The prompt-first terminal console is available with `node dist/index.js loop` or `node dist/index.js loop tui --workspace /path/to/isolated-checkout --config /path/to/trusted-policy.json`. Type an objective and press Enter; events are printed chronologically while the worker runs. `/help` lists commands, `/status` lists objectives, `/history [id]` inspects events, `/usage` shows accounting, `/models` shows configured providers, `/workspace [path]` and `/policy [path]` select the trusted target and policy, and `/quit` exits without stopping the worker. `/setup` creates a non-overwriting DeepSeek pilot policy for an isolated Forge checkout, discovering Flash and Pro from OpenCode. It does not authenticate or buy credits. Keep `FORGE_LOOP_HOME` on persistent storage. A detached worker does not survive machine shutdown; `/start` resumes eligible work. The current console does not enable deployment.
+
+Create a trusted JSON config outside the target checkout. Replace example IDs with authenticated provider/model IDs. Set checks to actual trusted commands for the repository, not arbitrary commands supplied by the model. Example:
+```json
+{
+  "models":[
+    {"id":"deepseek/REPLACE","reserveUsd":0.03,"roles":["build","review"]},
+    {"id":"google/REPLACE","reserveUsd":0.04,"roles":["build","review"]},
+    {"id":"openai/REPLACE","reserveUsd":0,"roles":["build","review"]}
+  ],
+  "monthlyUsd":5,"objectiveUsd":0.25,"maxAttempts":3,"timeoutMs":300000,
+  "checks":[["npm","test"]]
+}
+```
+Zero reserve is only appropriate for confirmed subscription-only access without automatic paid overage. Costs are conservative reservations and observed CLI event costs, not a guaranteed provider-side cap: OpenCode may omit usage events and a single invocation may exceed its reservation. Provider-side hard caps are required for unattended paid use.
+
+```sh
+node dist/index.js loop run "Fix a small reproducible bug" --workspace /path/to/disposable-checkout --config /path/to/trusted-policy.json
+node dist/index.js loop start
+node dist/index.js loop status
+node dist/index.js loop usage
+# inspect the event ledger for an objective
+node dist/index.js loop history <objective-id>
+```
+The loop starts a fresh model session with the objective and concise feedback. On a quota/auth/provider error it records a provider cooldown and selects another eligible provider. If none is available it waits and rechecks after 15 minutes rather than discarding the objective. If the build and checks are complete but a review provider is unavailable, the loop persists that review checkpoint and resumes review without repeating the build. It does not loop endlessly on engineering failures: attempts are bounded. After a crash it blocks an in-flight goal for workspace reconciliation; queued work and provider cooldowns persist. One worker per state database. Retry an interrupted objective only after inspecting the workspace. Independent review uses OpenCode's plan agent with a different provider, not a security sandbox. Checks are executed locally and a successful result is verified-local, not a release.
+
+### First-provider rehearsal
+If only DeepSeek is authenticated, explicitly set `"singleProviderPilot": true` and configure one model with both roles. This only enables a disposable local rehearsal: the review runs in a separate session but may use the same provider, and completion is labeled `verified-pilot`, not `verified-local` or a release. Remove that flag and configure two or three providers for regular cross-provider evaluation. A pilot does not authorize new purchases or a production deployment. `loop usage` shows reservations/observations and the number of invocations with unknown reported cost; `loop history` shows the durable objective event ledger.
+
+Remaining: automatic isolated workspace provisioning, MCP configuration adapter, robust complete-session usage reconciliation, automatic recovery from interrupted model/review stages, webhooks/scheduler wake-up for InstaBox, GitHub delivery, GroundControl MCP release and post-deployment acceptance, and real authenticated integration tests. No production mutations in this pilot.
