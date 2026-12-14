@@ -1,9 +1,14 @@
 import { describe,it,expect } from "vitest";
-import { parseInput,formatUsage,helpText,workspaceRoot,isEngineeringRequest } from "../loop/tui.js";
+import { parseInput,formatUsage,helpText,workspaceRoot,isEngineeringRequest,remoteEndpoint } from "../loop/tui.js";
 import { mkdtempSync,mkdirSync,rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 describe("Forge Loop prompt console",()=>{
+  it("accepts HTTPS MCP endpoints but rejects embedded credentials",()=>{
+    expect(remoteEndpoint("https://example.com/mcp")).toBe("https://example.com/mcp");
+    expect(()=>remoteEndpoint("https://user:secret@example.com/mcp")).toThrow();
+    expect(()=>remoteEndpoint("http://example.com/mcp")).toThrow();
+  });
   it("resolves nested checkouts and distinguishes questions from engineering work",()=>{
     const root=mkdtempSync(join(tmpdir(),"forge-root-"));
     try{mkdirSync(join(root,".git"));mkdirSync(join(root,"cli"));expect(workspaceRoot(join(root,"cli"))).toBe(root);expect(isEngineeringRequest("Get me the latest news on AI")).toBe(false);expect(isEngineeringRequest("Fix the Forge cost accounting bug")).toBe(true);}finally{rmSync(root,{recursive:true,force:true});}

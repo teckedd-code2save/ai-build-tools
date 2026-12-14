@@ -20,6 +20,9 @@ export const helpText=[
   "/setup               Discover DeepSeek models",
   "/repo [owner/name]   Select GitHub delivery repository",
   "/connect             Inspect GitHub and MCP connections",
+  "/connect github      Sign in to GitHub CLI",
+  "/connect vercel      Sign in to Vercel MCP",
+  "/connect gc <url>    Connect your GroundControl MCP endpoint",
   "/goal <objective>    Submit engineering work",
   "/ask <question>      Ask the model directly",
   "/result [id]         Read a saved response",
@@ -36,6 +39,11 @@ export function parseInput(input:string):{kind:"command"|"objective";name:string
 export function formatUsage(usage:ReturnType<Store["usage"]>):string[]{
   const totals=usage.goals.reduce<{reserved:number;reported:number;unknown:number}>((a,r)=>({reserved:a.reserved+Number(r.reservedOrObservedUsd??0),reported:a.reported+Number(r.reportedUsd??0),unknown:a.unknown+Number(r.unknownCalls??0)}),{reserved:0,reported:0,unknown:0});
   return ["Month "+usage.month,"Reserved/observed: $"+totals.reserved.toFixed(4),"Reported: $"+totals.reported.toFixed(4)+"; "+totals.unknown+" calls without reported cost","Reservations are not a provider spending cap."];
+}
+export function remoteEndpoint(value:string):string{
+  const u=new URL(value);
+  if(u.protocol!=="https:"||u.username||u.password||u.search||u.hash)throw new Error("Use an HTTPS MCP endpoint without credentials, query or fragment.");
+  return u.toString();
 }
 export function workspaceRoot(path:string):string{
   const root=realpathSync(path);let dir=root;
@@ -100,11 +108,13 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     if(models.code!==0||models.timedOut)throw new Error("Could not discover DeepSeek models.");
     const ids=models.output.split(/\r?\n/).map(s=>s.trim()).filter(s=>/^deepseek\/[\w./:-]+$/.test(s));
     const flash=ids.find(s=>/flash/i.test(s)),pro=ids.find(s=>/pro/i.test(s));
-    if(!flash||!pro)throw new Error("DeepSeek Flash and Pro were not both discovered; select a trusted policy.");
-    const config=validateConfig({singleProviderPilot:true,models:[{id:flash,reserveUsd:0.03,roles:["build"]},{id:pro,reserveUsd:0.08,roles:["review"]}],monthlyUsd:5,objectiveUsd:0.25,maxAttempts:2,timeoutMs:300000,checks:["typecheck","lint","test"].map(s=>["npm","--prefix","cli","run",s])});
+    if(!flash&&!pro&&!ids.length)throw new Error("No DeepSeek models discovered. Authenticate in OpenCode first.");
+    const worker=flash??pro??ids[0];
+    const configured=pro&&pro!==worker?[{id:worker,reserveUsd:0.03,roles:["build"]},{id:pro,reserveUsd:0.08,roles:["review"]}]:[{id:worker,reserveUsd:0.08,roles:["build","review"]}];
+    const config=validateConfig({singleProviderPilot:true,models:configured,monthlyUsd:5,objectiveUsd:0.25,maxAttempts:2,timeoutMs:300000,checks:["typecheck","lint","test"].map(s=>["npm","--prefix","cli","run",s])});
     mkdirSync(resolve(policy,".."),{recursive:true,mode:0o700});
     writeFileSync(policy,JSON.stringify(config,null,2)+"\n",{flag:"wx",mode:0o600});
-    say("Pilot policy created: "+policy,"Flash builds; Pro reviews. $0.25 reservation guard per objective, not a hard cap. Existing credits only; configure provider limits separately.");
+    say("Pilot policy created: "+policy,"DeepSeek pilot configured. $0.25 reservation guard per objective, not a hard cap. Existing credits only; configure provider limits separately.");
   }
   async function ask(text:string){
     if(!text.trim())throw new Error("Enter a question.");
@@ -132,13 +142,51 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     await installSkills([...ALL_SKILLS],join(root,".opencode","skills"));
     const g=submit(store,text,root,policy,target?{delivery:target}:{});say("Queued "+short(g.id)+": "+g.objective);startWorker();
   }
+  async function interactive(command:string,args:string[]){
+    rl.pause();
+    try{
+      await new Promise<void>((done,reject)=>{
+        const child=spawn(command,args,{cwd:home,stdio:"inherit"});
+        child.once("error",()=>reject(new Error(command+" is not available on this machine.")));
+        child.once("close",code=>code===0?done():reject(new Error(command+" did not complete successfully.")));
+      });
+    }finally{rl.resume();}
+  }
+  async function connect(argument:string){
+    const [name,...parts]=argument.split(/\s+/);
+    if(name==="github"){await interactive("gh",["auth","login"]);await interactive("gh",["auth","setup-git"]);say("GitHub login completed.");return;}
+    if(name==="vercel"||name==="gc"||name==="groundcontrol"||name==="context7"){
+      const server=name==="gc"?"groundcontrol":name;
+      const root=join(process.env.XDG_CONFIG_HOME??join(homedir(),".config"),"opencode");
+      const path=join(root,"opencode.json");
+      if(existsSync(join(root,"opencode.jsonc")))throw new Error("Existing OpenCode JSONC configuration detected. Use opencode mcp add to preserve it.");
+      const existing:Record<string,unknown>=existsSync(path)?JSON.parse(readFileSync(path,"utf8")):{};
+      if(!existing||typeof existing!=="object"||Array.isArray(existing))throw new Error("Invalid OpenCode configuration; unchanged.");
+      if(existing.mcp!==undefined&&(!existing.mcp||typeof existing.mcp!=="object"||Array.isArray(existing.mcp)))throw new Error("Invalid MCP section; unchanged.");
+      const mcp=(existing.mcp??{}) as Record<string,unknown>;
+      if(!mcp[server]){
+        const url=server==="vercel"?"https://mcp.vercel.com":server==="context7"?"https://mcp.context7.com/mcp":parts.join(" ")||process.env.FORGE_GC_MCP_URL;
+        if(!url)throw new Error("Use /connect gc https://your-groundcontrol-domain/mcp.");
+        mcp[server]={type:"remote",url:remoteEndpoint(url),enabled:true};
+        mkdirSync(root,{recursive:true,mode:0o700});
+        writeFileSync(path,JSON.stringify({...existing,mcp},null,2)+"\n",{mode:0o600});
+      }
+      if(server!=="context7")await interactive("opencode",["mcp","auth",server]);
+      const check=await run("opencode",["mcp","list"],home,15000);
+      say("MCP catalog check (connection status depends on the reported server state):",...check.output.split("\n").slice(0,30));return;
+    }
+    if(name)throw new Error("Supported connections: github, gc, vercel, context7.");
+    for(const [command,args,label] of [["gh",["auth","status"],"GitHub"],["opencode",["mcp","list"],"OpenCode MCP"]] as [string,string[],string][]){
+      try{const r=await run(command,args,home,15000);say(label+": "+(r.code===0&&!r.timedOut?"command succeeded":"not connected or check failed"));if(command==="opencode"&&r.code===0)say(...r.output.split("\n").slice(0,30));}catch{say(label+": CLI unavailable");}
+    }
+  }
   async function handle(input:string){
     const item=parseInput(input);if(!item)return;
     const a=item.argument;
     if(item.kind==="objective"){if(isEngineeringRequest(a))await engineering(a);else await ask(a);return;}
     switch(item.name){
       case "repo": if(a){if(a==="none")repository="";else{if(!validRepository(a))throw new Error("Use /repo owner/repository.");repository=a;}}say(repository?"GitHub delivery: "+repository+" (PR and CI only)":"Local execution; no GitHub repository selected.");break;
-      case "connect": {for(const [command,args,label] of [["gh",["auth","status"],"GitHub"],["opencode",["mcp","list"],"OpenCode MCP (GroundControl, Vercel, other tools)"]] as [string,string[],string][]){try{const r=await run(command,args,home,15000);say(label+": "+(r.code===0&&!r.timedOut?"command succeeded":"not connected or check failed"));if(command==="opencode"&&r.code===0)say(...r.output.split("\n").slice(0,30));}catch{say(label+": CLI unavailable");}}break;}
+      case "connect": await connect(a);break;
       case "goal": await engineering(a);break;
       case "ask": await ask(a);break;
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
