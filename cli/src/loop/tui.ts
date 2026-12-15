@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
 import { Store, submit, submitAnswer, validateConfig, run, type Model } from "./core.js";
+import { connectGitHub } from "./github-auth.js";
 import { prepareRepository, validRepository } from "./delivery.js";
 import { ALL_SKILLS } from "../constants.js";
 import { installSkills } from "../setup/skill-writer.js";
@@ -20,7 +21,8 @@ export const helpText=[
   "/setup               Discover DeepSeek models",
   "/repo [owner/name]   Select GitHub delivery repository",
   "/connect             Inspect GitHub and MCP connections",
-  "/connect github      Sign in to GitHub CLI",
+  "/connect github      Sign in using a device code",
+  "/connect github token  Recover using GitHub CLI credential sign-in",
   "/connect vercel      Sign in to Vercel MCP",
   "/connect gc <url>    Connect your GroundControl MCP endpoint",
   "/goal <objective>    Submit engineering work",
@@ -90,6 +92,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     }finally{closeSync(log);}
   }
   function poll(){
+    if(busy)return;
     const lines:string[]=[];
     for(const g of store.list()){
       const events=store.history(g.id);
@@ -142,19 +145,21 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     await installSkills([...ALL_SKILLS],join(root,".opencode","skills"));
     const g=submit(store,text,root,policy,target?{delivery:target}:{});say("Queued "+short(g.id)+": "+g.objective);startWorker();
   }
-  async function interactive(command:string,args:string[]){
+  async function interactive(command:string,args:string[],env?:NodeJS.ProcessEnv){
     rl.pause();
+    const raw=process.stdin.isRaw;
+    if(raw)process.stdin.setRawMode(false);
     try{
       await new Promise<void>((done,reject)=>{
-        const child=spawn(command,args,{cwd:home,stdio:"inherit"});
+        const child=spawn(command,args,{cwd:home,stdio:"inherit",env:{...process.env,...env}});
         child.once("error",()=>reject(new Error(command+" is not available on this machine.")));
         child.once("close",code=>code===0?done():reject(new Error(command+" did not complete successfully.")));
       });
-    }finally{rl.resume();}
+    }finally{if(raw)process.stdin.setRawMode(true);rl.resume();}
   }
   async function connect(argument:string){
     const [name,...parts]=argument.split(/\s+/);
-    if(name==="github"){await interactive("gh",["auth","login"]);await interactive("gh",["auth","setup-git"]);say("GitHub login completed.");return;}
+    if(name==="github"){if(parts.length&&parts.join(" ")!=="token")throw new Error("Use /connect github or /connect github token. Never enter credentials in a slash command.");await connectGitHub({cwd:home,interactive,say,method:parts[0]==="token"?"token":"device"});return;}
     if(name==="vercel"||name==="gc"||name==="groundcontrol"||name==="context7"){
       const server=name==="gc"?"groundcontrol":name;
       const root=join(process.env.XDG_CONFIG_HOME??join(homedir(),".config"),"opencode");
