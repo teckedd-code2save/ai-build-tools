@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync,
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
-import { Store, submit, submitAnswer, validateConfig, run, type Model } from "./core.js";
+import { Store, submit, submitAnswer, validateConfig, run, requestDraftDelivery, type Model } from "./core.js";
 import { connectGitHub } from "./github-auth.js";
 import { prepareRepository, validRepository } from "./delivery.js";
 import { ALL_SKILLS } from "../constants.js";
@@ -15,6 +15,7 @@ export const helpText=[
   "/status              Objectives and their state",
   "/history [id]        Recent activity for an objective",
   "/inspect [id]        Inspect objective feedback and workspace",
+  "/deliver-draft <id>  Recover existing work as an unverified draft PR",
   "/restart             Restart idle worker after updating Forge",
   "/usage               Reserved and reported model costs",
   "/models              Configured models and cooldowns",
@@ -199,6 +200,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
       case "help": say(...helpText.split("\n"));break;
       case "status": {const goals=store.list();say("Worker: "+(workerActive(store)?"running":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective+(g.delivery?.pr?"  "+g.delivery.pr:"")):["No objectives."]));break;}
+      case "deliver-draft": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /deliver-draft <objective ID>.");requestDraftDelivery(store,matches[0]);say("Draft recovery queued. Existing changes and local checks only; no model calls.");startWorker();break;}
       case "inspect": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.slice(0,1);if(matches.length!==1)throw new Error("Select an unambiguous objective ID using /status.");const g=matches[0];say(short(g.id)+" "+g.status,"Workspace: "+g.workspace,"Attempts: "+g.attempts+"/"+g.config.maxAttempts,...(g.feedback||"No feedback recorded.").split("\n"));break;}
       case "restart": {
         if(store.list().some(g=>["queued","running","delivering","waiting-provider","waiting-ci"].includes(g.status)))throw new Error("Worker has outstanding active work; restart only when idle.");
