@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { ALL_SKILLS } from "../constants.js";
 import { installSkills } from "../setup/skill-writer.js";
-import { isolationProbe } from "../loop/isolation.js";
+import { isolationProbe, modelRuntimeProbe } from "../loop/isolation.js";
 import { launchTui } from "../loop/tui.js";
 import { Store, submit, advance, run, runtimeId } from "../loop/core.js";
 
@@ -23,7 +23,7 @@ export function registerLoopCommand(program:Command){
     const version=await run("opencode",["--version"],workspace,15000);
     if(version.code!==0||version.timedOut)throw new Error("OpenCode version check failed.");
     console.log("OpenCode CLI detected: "+version.output.trim().slice(0,120));
-    if(o.strict){await isolationProbe(run,workspace);console.log("Strict worker isolation probe passed.");}
+    if(o.strict){await isolationProbe(run,workspace);console.log("Strict worker isolation probe passed.");console.log(await modelRuntimeProbe(run,workspace));}
     else console.log("Strict isolation not checked; use --strict.");
     console.log("Provider authentication and MCP access require separate live checks.");
   });

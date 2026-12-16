@@ -66,7 +66,7 @@ function workspacePath(workspace:string){
   if(root==="/"||root===homedir())throw new Error("Unsafe workspace root.");
   return root;
 }
-export async function isolatedRun(runner:typeof run,command:string,args:string[],workspace:string,timeout:number,options:{network?:boolean;provider?:string;readonly?:boolean}={}):Promise<RunResult>{
+export async function isolatedRun(runner:typeof run,command:string,args:string[],workspace:string,timeout:number,options:{network?:boolean;provider?:string;readonly?:boolean;diagnostic?:boolean}={}):Promise<RunResult>{
   const bwrap=bwrapPath(),root=workspacePath(workspace),scratch=mkdtempSync(join(tmpdir(),"forge-isolated-"));
   try{
     const model=command==="opencode";let opencode:string|undefined;
@@ -81,9 +81,9 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
       let stored:unknown;if(existsSync(authPath))stored=JSON.parse(readFileSync(authPath,"utf8"));
       const id=options.provider??"";
       const credential=providerCredential(id,process.env,stored);
-      if(!credential)throw new Error("Strict mode needs a scoped API key for provider "+id+". OAuth or account credentials are not copied.");
+      if(!credential&&!options.diagnostic)throw new Error("Strict mode needs a scoped API key for provider "+id+". OAuth or account credentials are not copied.");
       const authDir=join(scratch,".local/share/opencode");mkdirSync(authDir,{recursive:true,mode:0o700});
-      writeFileSync(join(authDir,"auth.json"),JSON.stringify({[id]:credential}),{mode:0o600});
+      writeFileSync(join(authDir,"auth.json"),JSON.stringify(credential?{[id]:credential}:{}),{mode:0o600});
       const cfgDir=join(scratch,".config/opencode");mkdirSync(cfgDir,{recursive:true,mode:0o700});
       writeFileSync(join(cfgDir,"opencode.json"),JSON.stringify({permission:{external_directory:"deny",edit:options.readonly?"deny":"allow",bash:options.readonly?"deny":"allow"},mcp:{}}),{mode:0o600});
     }
@@ -100,4 +100,34 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
 export async function isolationProbe(runner:typeof run,workspace:string){
   const r=await isolatedRun(runner,"/bin/sh",["-c","test \"$HOME\" = /home/forge && test ! -e /run/docker.sock && test -d /workspace/.git && node --version && git --version && test -z \"$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN\" && ! touch /workspace/.git/forge-probe"],resolve(workspace),15000);
   if(r.code!==0||r.timedOut)throw new Error("Strict isolation probe failed: "+r.output.slice(-1000));
+}
+
+export function runtimeDiagnostic(r:RunResult):string{
+  // Preserve actionable infrastructure errors, without persisting arbitrary model
+  // output, environment dumps, credentials, prompts or repository contents.
+  const raw=r.output;
+  const checks:[RegExp,string][]=[
+    [/bwrap:.*(?:permission denied|operation not permitted|read-only file system)/i,"Bubblewrap mount or permission failure"],
+    [/\/proc\/self\/exe|\/proc\/[0-9]+\/exe/i,"OpenCode runtime requires a process executable link in procfs"],
+    [/\/proc\/self\/(?:maps|fd)|\/proc\/[0-9]+\/(?:maps|fd)/i,"OpenCode runtime requires process metadata in procfs"],
+    [/read-only file system|EROFS/i,"Runtime attempted to write to a read-only mount"],
+    [/could not resolve|ENOTFOUND|EAI_AGAIN|DNS/i,"Network name resolution failed"],
+    [/certificate|UNABLE_TO_VERIFY|SELF_SIGNED_CERT/i,"TLS certificate verification failed"],
+    [/no space left|ENOSPC/i,"Storage capacity exhausted"],
+    [/exec format error|cannot execute binary|GLIBC_/i,"Executable or system-library incompatibility"],
+    [/no such file or directory|ENOENT/i,"Required runtime file or executable not found"],
+    [/segmentation fault|SIGSEGV|panic:|fatal error/i,"Runtime crashed"],
+    [/unknown option|unknown argument|unrecognized option/i,"OpenCode CLI argument incompatible"],
+    [/permission denied|EACCES/i,"Runtime filesystem permission denied"]
+  ];
+  const matched=checks.find(([pattern])=>pattern.test(raw));
+  return "exit="+r.code+"; timedOut="+r.timedOut+"; outputChars="+raw.length+"; "+(matched?matched[1]:"No recognized infrastructure diagnostic; use the local no-model runtime doctor.");
+}
+export async function modelRuntimeProbe(runner:typeof run,workspace:string){
+  const base=resolve(workspace);
+  const version=await isolatedRun(runner,"opencode",["--version"],base,15000,{network:true,readonly:true,diagnostic:true});
+  if(version.code!==0||version.timedOut||!version.output.trim())throw new Error("Isolated OpenCode version failed: "+runtimeDiagnostic(version));
+  const help=await isolatedRun(runner,"opencode",["run","--help"],base,15000,{network:true,readonly:true,diagnostic:true});
+  if(help.code!==0||help.timedOut||!help.output.includes("--format"))throw new Error("Isolated OpenCode run initialization failed: "+runtimeDiagnostic(help));
+  return "Isolated OpenCode executable and run command available; no model called.";
 }

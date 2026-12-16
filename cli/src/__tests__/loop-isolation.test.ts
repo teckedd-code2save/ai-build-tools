@@ -1,5 +1,5 @@
 import { describe,it,expect } from "vitest";
-import { providerCredential,sandboxArgs,selectProcMode } from "../loop/isolation.js";
+import { providerCredential,sandboxArgs,selectProcMode,runtimeDiagnostic } from "../loop/isolation.js";
 describe("isolation policy",()=>{
   it("copies only a selected API credential, never OAuth or deployment tokens",()=>{
     const stored={deepseek:{type:"api",key:"test"},openai:{type:"oauth",refresh:"test"},github:{type:"api",key:"not-copied"}};
@@ -31,5 +31,15 @@ describe("nested namespace support",()=>{
     await expect(selectProcMode(async()=>({code:1,output:"namespace unavailable",timedOut:false}))).rejects.toThrow("Strict namespace probe failed");
     await expect(selectProcMode(async()=>denied)).rejects.toThrow("Strict empty-proc namespace probe failed");
     await expect(selectProcMode(async()=>({...denied,timedOut:true}))).rejects.toThrow("Strict namespace probe failed");
+  });
+});
+
+describe("safe runtime diagnostics",()=>{
+  it("classifies errors without recording secret-bearing raw output",()=>{
+    const result=runtimeDiagnostic({code:1,timedOut:false,output:"ENOENT /proc/self/exe\nDEEPSEEK_API_KEY=secret"});
+    expect(result).toContain("procfs");expect(result).toContain("exit=1");expect(result).not.toContain("secret");expect(result).not.toContain("DEEPSEEK_API_KEY");
+  });
+  it("does not guess an unrecognized root cause",()=>{
+    expect(runtimeDiagnostic({code:1,timedOut:false,output:"opaque failure"})).toContain("No recognized infrastructure diagnostic");
   });
 });
