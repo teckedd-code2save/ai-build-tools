@@ -9,7 +9,7 @@ import { changedFiles, deliverRepository, observeCI, type RepositoryTarget } fro
 
 import { advanceMission, type Mission } from "./mission.js";
 
-import { isolatedRun, type IsolationMode } from "./isolation.js";
+import { isolatedRun, runtimeDiagnostic, type IsolationMode } from "./isolation.js";
 
 export type Model = { id: string; reserveUsd: number; roles: ("build" | "review")[] };
 export type Config = { models: Model[]; monthlyUsd: number; objectiveUsd: number; maxAttempts: number; timeoutMs: number; checks: string[][]; singleProviderPilot?: boolean; isolation?: IsolationMode; browserChecks?: string[][]; setup?: string[][] };
@@ -155,7 +155,7 @@ async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude
     if((r.code!==0||ev.error)&&unavailable(ev.error||r.output)){
       s.cool(m.id);s.event(g,"provider-unavailable",m.id);providerFailed=true;continue;
     }
-    if(r.code!==0||ev.error||!ev.text.trim())return {kind:"failed",text:"Agent did not provide a usable response; inspect local OpenCode session."};
+    if(r.code!==0||ev.error||!ev.text.trim()){const diagnostic=runtimeDiagnostic(r);s.event(g,"runtime-diagnostic",m.id+" "+diagnostic);return {kind:"failed",text:"Agent did not provide a usable response. "+diagnostic};}
     s.event(g,"model-finished",m.id+"; usage "+(ev.accounted?"reported":"unknown; reservation retained"));
     return {kind:"ok",text:ev.text,model:m};
   }
