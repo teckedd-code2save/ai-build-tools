@@ -29,7 +29,7 @@ describe("durable mission execution",()=>{
       await git(["switch","-c","forge-loop/abc"]);
       const builder={id:"deepseek/flash",reserveUsd:0.01,roles:["build"] as ("build"|"review")[]};
       const reviewer={id:"google/pro",reserveUsd:0.01,roles:["review"] as ("build"|"review")[]};
-      let g:Goal={id:"mission",objective:"Implement two tasks",workspace,config:{models:[builder,reviewer],monthlyUsd:5,objectiveUsd:1,maxAttempts:2,timeoutMs:10000,checks:[["trusted-check"]]},status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),delivery:{repo:"owner/repo",base:"main",branch:"forge-loop/abc"},mission:newMission()};
+      let g:Goal={id:"mission",objective:"Implement two tasks",workspace,config:{isolation:"pilot",models:[builder,reviewer],monthlyUsd:5,objectiveUsd:1,maxAttempts:2,timeoutMs:10000,checks:[["trusted-check"]]},status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),delivery:{repo:"owner/repo",base:"main",branch:"forge-loop/abc"},mission:newMission()};
       s.put(g);let builds=0,reviews=0,checks=0,pushes=0,creates=0,remoteSha="",pr=false;
       const runner:typeof run=async(cmd,args,cwd,timeout)=>{
         const ok=(output="")=>({code:0,output,timedOut:false});

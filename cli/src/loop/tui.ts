@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
 import { Store, submit, submitAnswer, validateConfig, run, requestDraftDelivery, runtimeId, type Model } from "./core.js";
+import { isolationProbe, isolatedRun } from "./isolation.js";
 import { newMission } from "./mission.js";
 import { connectGitHub } from "./github-auth.js";
 import { prepareRepository, validRepository } from "./delivery.js";
@@ -15,6 +16,8 @@ const short=(id:string)=>id.slice(0,8);
 export const helpText=[
   "/status              Objectives and their state",
   "/history [id]        Recent activity for an objective",
+  "/doctor              Verify strict worker isolation on a Git checkout",
+  "/resume <id>         Resume a paused mission from its checkpoint",
   "/mission <objective>  Plan and execute a multi-task GitHub mission",
   "/inspect [id]        Inspect objective feedback and workspace",
   "/deliver-draft <id>  Recover existing work as an unverified draft PR",
@@ -155,16 +158,16 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     await ensureWorker();
     let root=workspaceRoot(workspace);
     let target;
+    const cfg=loadPolicy();
     if(repository){
       say("Preparing isolated GitHub branch for "+repository+"...");
       const prepared=await prepareRepository(repository,home);
       root=prepared.workspace;target=prepared.target;
-      if(existsSync(join(root,"cli","package-lock.json"))){
-        const installed=await run("npm",["--prefix","cli","ci"],root,300000);
-        if(installed.code!==0||installed.timedOut)throw new Error("Repository dependencies failed to install.");
-      }
+      if(planned&&cfg.isolation!=="pilot")await isolationProbe(run,root);
+      const setup=cfg.setup??(existsSync(join(root,"cli","package-lock.json"))?[["npm","--prefix","cli","ci"]]:existsSync(join(root,"package-lock.json"))?[["npm","ci"]]:[]);
+      for(const [cmd,...args] of setup){const installed=planned&&cfg.isolation!=="pilot"?await isolatedRun(run,cmd,args,root,300000,{network:true}):await run(cmd,args,root,300000);if(installed.code!==0||installed.timedOut)throw new Error("Trusted setup failed: "+cmd);}
+      if(planned&&cfg.isolation==="pilot")say("WARNING: unisolated pilot; not trusted for serious workloads.");
     }else if(process.argv[1]&&realpathSync(process.argv[1]).startsWith(root+"/"))throw new Error("Select /repo owner/name for delivery or /workspace for an isolated local checkout.");
-    const cfg=loadPolicy();
     if(cfg.checks.some(c=>c.includes("cli"))&&!existsSync(join(root,"cli","package.json")))throw new Error("Select a trusted policy with checks for this repository using /policy.");
     await installSkills([...ALL_SKILLS],join(root,".opencode","skills"));
     const g=submit(store,text,root,policy,target?{delivery:target,...(planned?{mission:newMission()}:{})}:{});say("Queued "+short(g.id)+": "+g.objective);startWorker();
@@ -218,6 +221,8 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       case "connect": await connect(a);break;
       case "goal": await engineering(a,Boolean(repository));break;
       case "mission": await engineering(a,true);break;
+      case "doctor": await isolationProbe(run,workspaceRoot(workspace));say("Strict isolation probe passed for this checkout. Provider and deployment grants require separate checks.");break;
+      case "resume": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /resume <id>.");const g=matches[0];if(!g.mission||!["waiting-budget","waiting-provider","blocked"].includes(g.status)||g.mission.inflight==="model"||g.feedback.includes("Interrupted model call"))throw new Error("Only checkpointed paused missions can resume; interrupted model calls need reconciliation.");await ensureWorker();if(g.status==="waiting-budget"){const updated=loadPolicy();if(JSON.stringify({...updated,monthlyUsd:g.config.monthlyUsd,objectiveUsd:g.config.objectiveUsd})!==JSON.stringify(g.config))throw new Error("Only budget limits may change for a paused mission; other policy changes require a new objective.");g.config=updated;}g.status="queued";g.nextAt=0;store.put(g);store.event(g,"resume-requested","Resume current stage; preserve completed tasks and spend.");say("Resumed "+short(g.id)+" at "+g.mission.phase);break;}
       case "ask": await ask(a);break;
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
       case "help": say(...helpText.split("\n"));break;
