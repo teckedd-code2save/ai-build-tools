@@ -20,6 +20,16 @@ export async function prepareRepository(repo:string,home:string,runner:typeof ru
   if(switched.code!==0||switched.timedOut)throw new Error("Could not create objective branch.");
   return {workspace,target:{repo:v.nameWithOwner,base:v.defaultBranchRef.name,branch}};
 }
+// Inspect the actual deliverable, not agent claims or harness-installed skills.
+export async function changedFiles(target:RepositoryTarget,workspace:string,runner:typeof run=run):Promise<string[]>{
+  const get=async(args:string[])=>{
+    const r=await runner("git",args,workspace,30000);
+    if(r.code!==0||r.timedOut)throw new Error("Could not inspect repository changes.");
+    return r.output.split("\x00").filter(Boolean);
+  };
+  const paths=[...await get(["diff","--name-only","-z","origin/"+target.base,"--",".",":(exclude).opencode/skills/**"]),...await get(["ls-files","--others","--exclude-standard","-z","--",".",":(exclude).opencode/skills/**"])];
+  return [...new Set(paths)].filter(p=>!p.startsWith(".opencode/skills/")).sort();
+}
 export async function deliverRepository(target:RepositoryTarget,workspace:string,objective:string,runner:typeof run=run):Promise<RepositoryTarget>{
   if(!validRepository(target.repo)||!/^forge-loop\/[a-f0-9-]+$/.test(target.branch))throw new Error("Unapproved delivery target.");
   const execute=async(cmd:string,args:string[])=>{

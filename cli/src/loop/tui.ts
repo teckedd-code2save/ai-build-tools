@@ -14,6 +14,8 @@ const short=(id:string)=>id.slice(0,8);
 export const helpText=[
   "/status              Objectives and their state",
   "/history [id]        Recent activity for an objective",
+  "/inspect [id]        Inspect objective feedback and workspace",
+  "/restart             Restart idle worker after updating Forge",
   "/usage               Reserved and reported model costs",
   "/models              Configured models and cooldowns",
   "/workspace [path]    View or select an isolated checkout",
@@ -197,6 +199,13 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
       case "help": say(...helpText.split("\n"));break;
       case "status": {const goals=store.list();say("Worker: "+(workerActive(store)?"running":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective+(g.delivery?.pr?"  "+g.delivery.pr:"")):["No objectives."]));break;}
+      case "inspect": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.slice(0,1);if(matches.length!==1)throw new Error("Select an unambiguous objective ID using /status.");const g=matches[0];say(short(g.id)+" "+g.status,"Workspace: "+g.workspace,"Attempts: "+g.attempts+"/"+g.config.maxAttempts,...(g.feedback||"No feedback recorded.").split("\n"));break;}
+      case "restart": {
+        if(store.list().some(g=>["queued","running","delivering","waiting-provider","waiting-ci"].includes(g.status)))throw new Error("Worker has outstanding active work; restart only when idle.");
+        const row=store.db.prepare("SELECT pid FROM worker WHERE id=1").get();
+        if(row&&workerActive(store)){process.kill(Number(row.pid),"SIGTERM");for(let i=0;i<60&&workerActive(store);i++)await new Promise(r=>setTimeout(r,200));if(workerActive(store))throw new Error("Worker has not stopped; no second worker started.");}
+        startingUntil=0;startWorker();break;
+      }
       case "history": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.slice(0,1);if(matches.length!==1)throw new Error("Select an unambiguous objective ID using /status.");say(...store.history(matches[0].id).slice(-30).map(e=>new Date(Number(e.at)).toISOString().slice(11,19)+"  "+String(e.kind)+"  "+String(e.detail)));break;}
       case "usage": say(...formatUsage(store.usage()));break;
       case "models": say(...loadPolicy().models.map(m=>m.id+"  "+m.roles.join(", ")),...Object.entries(store.cooldowns()).filter(([,v])=>v>Date.now()).map(([p,v])=>p+" cooldown until "+new Date(v).toISOString()));break;

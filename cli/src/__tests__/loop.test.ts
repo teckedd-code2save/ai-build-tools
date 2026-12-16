@@ -77,3 +77,16 @@ describe("single provider rehearsal",()=>{
     }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
   });
 });
+
+describe("delivery evidence gate",()=>{
+  it("rejects empty implementation before tests or reviewer and retains corrective feedback",async()=>{
+    const dir=mkdtempSync(join(tmpdir(),"forge-no-change-"));const s=new Store(dir);
+    try{
+      const g:Goal={id:"empty",objective:"Fix cost accounting",workspace:dir,config:{models,monthlyUsd:5,objectiveUsd:1,maxAttempts:2,timeoutMs:1000,checks:[["test-command"]]},status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),delivery:{repo:"owner/repo",base:"main",branch:"forge-loop/abc"}};
+      s.put(g);const calls:string[]=[];
+      const fake=async(cmd:string,args:string[])=>{calls.push(cmd);if(cmd==="git")return {code:0,timedOut:false,output:""};expect(args).toContain("--dir");return {code:0,timedOut:false,output:'{"type":"text","part":{"text":"implemented"}}'};};
+      await advance(s,g,fake);expect(g.status).toBe("queued");expect(g.feedback).toContain("No deliverable");expect(calls).toEqual(["opencode","git","git"]);
+      await advance(s,g,fake);expect(g.status).toBe("blocked");expect(g.attempts).toBe(2);expect(s.history(g.id).filter(e=>e.kind==="no-changes")).toHaveLength(2);
+    }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
+  });
+});
