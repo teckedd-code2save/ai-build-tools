@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { candidates, unavailable, parseEvents, Store, advance, type Goal, validateConfig } from "../loop/core.js";
+import { candidates, unavailable, parseEvents, createEventParser, run, Store, advance, type Goal, validateConfig } from "../loop/core.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,27 @@ describe("Forge Loop routing",()=>{
   it("uses an independent review provider",()=>expect(candidates(models,"review",{},100,"deepseek")).toEqual(models.slice(1)));
   it("does not treat ordinary test failures as provider failures",()=>expect(unavailable("assertion failed")).toBe(false));
   it("does not invent missing cost",()=>expect(parseEvents('{"type":"text","part":{"text":"done"}}').accounted).toBe(false));
+  it("accumulates cost across arbitrarily split stream chunks",()=>{
+    const parser=createEventParser();
+    const first=JSON.stringify({type:"step_finish",part:{cost:0.0125}});
+    const second=JSON.stringify({type:"step_finish",part:{cost:0.0075}});
+    const combined=first+"\r\n"+second+"\n";
+    parser.push(combined.slice(0,17));
+    parser.push(combined.slice(17,30));
+    parser.push(combined.slice(30));
+    const result=parser.finish();
+    expect(result.cost).toBeCloseTo(0.02);
+    expect(result.accounted).toBe(true);
+  });
+  it("keeps early streaming cost when retained output is truncated",async()=>{
+    const script='process.stdout.write(JSON.stringify({type:"step_finish",part:{cost:0.01}})+"\\n");process.stdout.write(JSON.stringify({type:"text",part:{text:"x".repeat(70000)}})+"\\n");process.stdout.write(JSON.stringify({type:"step_finish",part:{cost:0.02}})+"\\n");';
+    const result=await run(process.execPath,["-e",script],process.cwd(),5000);
+    expect(result.code).toBe(0);
+    expect(result.events?.accounted).toBe(true);
+    expect(result.events?.cost).toBeCloseTo(0.03);
+    expect(result.output.length).toBeLessThanOrEqual(64000);
+    expect(parseEvents(result.output).cost).toBeLessThan(0.03);
+  });
   it("persists a reservation and cooldown across reopen",()=>{
     const dir=mkdtempSync(join(tmpdir(),"forge-loop-"));
     try{
@@ -87,6 +108,23 @@ describe("delivery evidence gate",()=>{
       const fake=async(cmd:string,args:string[])=>{calls.push(cmd);if(cmd==="git")return {code:0,timedOut:false,output:""};expect(args).toContain("--dir");return {code:0,timedOut:false,output:'{"type":"text","part":{"text":"implemented"}}'};};
       await advance(s,g,fake);expect(g.status).toBe("queued");expect(g.feedback).toContain("No deliverable");expect(calls).toEqual(["opencode","git","git"]);
       await advance(s,g,fake);expect(g.status).toBe("blocked");expect(g.attempts).toBe(2);expect(s.history(g.id).filter(e=>e.kind==="no-changes")).toHaveLength(2);
+    }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+describe("streaming usage reconciliation",()=>{
+  it("reconciles streamed events even when output was not retained in full",async()=>{
+    const dir=mkdtempSync(join(tmpdir(),"forge-loop-stream-"));
+    const s=new Store(dir);
+    try{
+      const g:Goal={id:"stream",objective:"answer",workspace:dir,config:{models,monthlyUsd:5,objectiveUsd:1,maxAttempts:1,timeoutMs:1000,checks:[["test-command"]]},status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),mode:"answer"};
+      s.put(g);
+      await advance(s,g,async()=>({code:0,timedOut:false,output:"truncated",events:{text:"done",error:"",cost:0.012,accounted:true,toolCalls:1,toolErrors:0}}));
+      const usage=s.usage().goals[0];
+      expect(usage.calls).toBe(1);
+      expect(usage.unknownCalls).toBe(0);
+      expect(Number(usage.reportedUsd)).toBeCloseTo(0.012);
+      expect(Number(usage.reservedOrObservedUsd)).toBeCloseTo(0.02);
     }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
   });
 });
