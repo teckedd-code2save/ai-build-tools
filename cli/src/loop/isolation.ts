@@ -4,6 +4,7 @@ import { join,delimiter,resolve } from "node:path";
 import type { run,RunResult } from "./core.js";
 
 export type IsolationMode="strict"|"pilot";
+export type ProcMode="private"|"empty";
 const PROVIDER_ENV:Record<string,string>={deepseek:"DEEPSEEK_API_KEY",google:"GOOGLE_GENERATIVE_AI_API_KEY",openai:"OPENAI_API_KEY",anthropic:"ANTHROPIC_API_KEY"};
 export function providerCredential(id:string,env:NodeJS.ProcessEnv,stored:unknown):{type:"api";key:string}|undefined{
   if(!/^[a-z0-9-]+$/.test(id))return undefined;
@@ -29,8 +30,8 @@ function bwrapPath(){
   for(const path of ["/usr/bin/bwrap","/bin/bwrap"])if(existsSync(path))return path;
   throw new Error("Strict isolation unavailable: install bubblewrap on the worker and run /doctor. No unsafe fallback.");
 }
-export function sandboxArgs(workspace:string,scratch:string,network:boolean,model:boolean,opencode?:string,nodeRoot?:string):string[]{
-  const args=["--unshare-all",...(network?["--share-net"]:[]),"--die-with-parent","--new-session","--cap-drop","ALL","--clearenv","--proc","/proc","--dev","/dev","--tmpfs","/tmp","--dir","/run","--dir","/etc","--dir","/home","--dir","/forge-bin"];
+export function sandboxArgs(workspace:string,scratch:string,network:boolean,model:boolean,opencode?:string,nodeRoot?:string,proc:ProcMode="private"):string[]{
+  const args=["--unshare-all",...(network?["--share-net"]:[]),"--die-with-parent","--new-session","--cap-drop","ALL","--clearenv",proc==="private"?"--proc":"--tmpfs","/proc","--dev","/dev","--tmpfs","/tmp","--dir","/run","--dir","/etc","--dir","/home","--dir","/forge-bin"];
   for(const p of ["/usr","/bin","/sbin","/lib","/lib64","/etc/ssl/certs","/etc/resolv.conf","/etc/hosts","/etc/nsswitch.conf","/etc/ld.so.cache"]){
     if(existsSync(p))args.push("--ro-bind",p,p);
   }
@@ -41,6 +42,15 @@ export function sandboxArgs(workspace:string,scratch:string,network:boolean,mode
     "--setenv","HOME","/home/forge","--setenv","XDG_DATA_HOME","/home/forge/.local/share","--setenv","XDG_CONFIG_HOME","/home/forge/.config","--setenv","XDG_CACHE_HOME","/home/forge/.cache","--setenv","GIT_CONFIG_NOSYSTEM","1","--setenv","GIT_CONFIG_GLOBAL","/dev/null","--setenv","LANG","C.UTF-8","--setenv","CI","1","--setenv","TMPDIR","/tmp");
   if(model)args.push("--setenv","OPENCODE_DISABLE_PROJECT_CONFIG","1","--setenv","OPENCODE_DISABLE_AUTOUPDATE","1");
   return args.concat("--chdir","/workspace","--");
+}
+// Only retry the harmless namespace probe, never a model, setup or test command.
+export async function selectProcMode(probe:(mode:ProcMode)=>Promise<RunResult>):Promise<ProcMode>{
+  const standard=await probe("private");
+  if(standard.code===0&&!standard.timedOut)return "private";
+  if(standard.timedOut||!/can't mount proc on \/proc: (?:operation not permitted|permission denied)/i.test(standard.output))throw new Error("Strict namespace probe failed: "+standard.output.slice(-1000));
+  const nested=await probe("empty");
+  if(nested.code!==0||nested.timedOut)throw new Error("Strict empty-proc namespace probe failed: "+nested.output.slice(-1000));
+  return "empty";
 }
 function nodeRuntime():string|undefined{
   const path=executable("node");
@@ -78,7 +88,9 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
       writeFileSync(join(cfgDir,"opencode.json"),JSON.stringify({permission:{external_directory:"deny",edit:options.readonly?"deny":"allow",bash:options.readonly?"deny":"allow"},mcp:{}}),{mode:0o600});
     }
     const mapped=args.map((a,i)=>i>0&&args[i-1]==="--dir"&&a===workspace?"/workspace":a);
-    const mount=sandboxArgs(root,scratch,options.network===true,model,opencode,nodeRuntime());
+    const nodeRoot=nodeRuntime();
+    const mode=await selectProcMode(proc=>runner(bwrap,[...sandboxArgs(root,scratch,options.network===true,false,undefined,nodeRoot,proc),"/bin/sh","-c",'test ! -e /run/docker.sock && test "$HOME" = /home/forge && test -z "$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN" && ! touch /workspace/.git/forge-probe'],root,15000));
+    const mount=sandboxArgs(root,scratch,options.network===true,model,opencode,nodeRoot,mode);
     // Read-only review/planning cannot write the checkout, even if project permissions are overridden.
     if(options.readonly){const i=mount.indexOf("--bind");mount[i]="--ro-bind";}
     const executablePath=model?(insideSystem(opencode!)?opencode!:"/forge-bin/opencode"):command;
@@ -86,6 +98,6 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
   }finally{rmSync(scratch,{recursive:true,force:true});}
 }
 export async function isolationProbe(runner:typeof run,workspace:string){
-  const r=await isolatedRun(runner,"/bin/sh",["-c","test \"$HOME\" = /home/forge && test ! -e /run/docker.sock && test -d /workspace/.git && test -z \"$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN\" && ! touch /workspace/.git/forge-probe"],resolve(workspace),15000);
-  if(r.code!==0||r.timedOut)throw new Error("Strict isolation probe failed; host namespaces or toolchain unavailable.");
+  const r=await isolatedRun(runner,"/bin/sh",["-c","test \"$HOME\" = /home/forge && test ! -e /run/docker.sock && test -d /workspace/.git && node --version && git --version && test -z \"$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN\" && ! touch /workspace/.git/forge-probe"],resolve(workspace),15000);
+  if(r.code!==0||r.timedOut)throw new Error("Strict isolation probe failed: "+r.output.slice(-1000));
 }
