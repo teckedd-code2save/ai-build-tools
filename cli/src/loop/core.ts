@@ -2,14 +2,16 @@ import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { changedFiles, deliverRepository, observeCI, type RepositoryTarget } from "./delivery.js";
 
+import { advanceMission, type Mission } from "./mission.js";
+
 export type Model = { id: string; reserveUsd: number; roles: ("build" | "review")[] };
 export type Config = { models: Model[]; monthlyUsd: number; objectiveUsd: number; maxAttempts: number; timeoutMs: number; checks: string[][]; singleProviderPilot?: boolean };
-export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; delivery?: RepositoryTarget; review?: { builder: string; checks: string[]; files?: string[] }; draftDelivery?: boolean };
+export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; delivery?: RepositoryTarget; review?: { builder: string; checks: string[]; files?: string[] }; draftDelivery?: boolean; mission?: Mission };
 export type ParsedEvents = { text: string; error: string; cost: number; accounted: boolean; toolCalls: number; toolErrors: number };
 export type RunResult = { code: number; output: string; timedOut: boolean; events?: ParsedEvents };
 export const provider = (id: string) => id.split("/")[0];
@@ -75,12 +77,14 @@ export function createEventParser(){
 export function parseEvents(output:string) {
   const parser=createEventParser();parser.push(output);return parser.finish();
 }
+let runtimeHash:string|undefined;
+export function runtimeId():string{return runtimeHash??=createHash("sha256").update(readFileSync(realpathSync(process.argv[1]))).digest("hex");}
 export class Store {
   db:DatabaseSync;
   constructor(home=process.env.FORGE_LOOP_HOME??join(homedir(),".forge-loop")){
     mkdirSync(home,{recursive:true,mode:0o700});
     this.db=new DatabaseSync(join(home,"loop.db"));
-    this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS goals(id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS cooldown(provider TEXT PRIMARY KEY,until INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS spend(id TEXT PRIMARY KEY,goal TEXT,at INTEGER,amount REAL,observed REAL); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,goal TEXT,at INTEGER,kind TEXT,detail TEXT); CREATE TABLE IF NOT EXISTS worker(id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER);");
+    this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS goals(id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS cooldown(provider TEXT PRIMARY KEY,until INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS spend(id TEXT PRIMARY KEY,goal TEXT,at INTEGER,amount REAL,observed REAL); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,goal TEXT,at INTEGER,kind TEXT,detail TEXT); CREATE TABLE IF NOT EXISTS worker(id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER); CREATE TABLE IF NOT EXISTS worker_meta(pid INTEGER PRIMARY KEY,runtime TEXT NOT NULL);");
   }
   get(id:string):Goal {const r=this.db.prepare("SELECT data FROM goals WHERE id=?").get(id);if(!r)throw new Error("Unknown objective: "+id);return JSON.parse(String(r.data));}
   list():Goal[]{return this.db.prepare("SELECT data FROM goals").all().map(r=>JSON.parse(String(r.data)));}
@@ -106,17 +110,18 @@ export class Store {
     this.get(id);
     return this.db.prepare("SELECT at,kind,detail FROM events WHERE goal=? ORDER BY id").all(id);
   }
+  workerRuntime(){const r=this.db.prepare("SELECT m.runtime FROM worker w JOIN worker_meta m ON m.pid=w.pid WHERE w.id=1").get();return r?String(r.runtime):undefined;}
   claim(){
     this.db.exec("BEGIN IMMEDIATE");
     try{
       const old=this.db.prepare("SELECT pid FROM worker WHERE id=1").get();
       if(old){let alive=true;try{process.kill(Number(old.pid),0);}catch(e){alive=(e as NodeJS.ErrnoException).code!=="ESRCH";}if(alive)throw new Error("Another Forge Loop worker is active.");}
-      this.db.prepare("INSERT OR REPLACE INTO worker VALUES(1,?)").run(process.pid);this.db.exec("COMMIT");
+      this.db.prepare("INSERT OR REPLACE INTO worker VALUES(1,?)").run(process.pid);this.db.prepare("DELETE FROM worker_meta").run();this.db.prepare("INSERT INTO worker_meta VALUES(?,?)").run(process.pid,runtimeId());this.db.exec("COMMIT");
     }catch(e){this.db.exec("ROLLBACK");throw e;}
   }
-  release(){this.db.prepare("DELETE FROM worker WHERE pid=?").run(process.pid);}
+  release(){this.db.prepare("DELETE FROM worker WHERE pid=?").run(process.pid);this.db.prepare("DELETE FROM worker_meta WHERE pid=?").run(process.pid);}
 }
-export function submit(store:Store,objective:string,workspace:string,configPath:string, extras:Partial<Pick<Goal,"mode"|"delivery">>={}):Goal {
+export function submit(store:Store,objective:string,workspace:string,configPath:string, extras:Partial<Pick<Goal,"mode"|"delivery"|"mission">>={}):Goal {
   if(!objective.trim())throw new Error("Objective required.");
   const config=validateConfig(JSON.parse(readFileSync(resolve(configPath),"utf8")));
   const g:Goal={id:randomUUID(),objective,workspace:realpathSync(workspace),config,status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),...extras};
@@ -125,16 +130,16 @@ export function submit(store:Store,objective:string,workspace:string,configPath:
 export function submitAnswer(store:Store,objective:string,workspace:string,configPath:string):Goal {
   return submit(store,objective,workspace,configPath,{mode:"answer"});
 }
-type Outcome={kind:"ok"|"wait"|"budget"|"failed";text:string;model?:Model};
-async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude?:string, runner: typeof run = run):Promise<Outcome>{
-  const pool=candidates(g.config.models,role,s.cooldowns(),Date.now(),exclude);
+export type Outcome={kind:"ok"|"wait"|"budget"|"failed";text:string;model?:Model};
+async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude?:string, runner: typeof run = run, readonly=false, escalate=false):Promise<Outcome>{
+  const pool=candidates(g.config.models,role,s.cooldowns(),Date.now(),exclude);if(escalate)pool.reverse();
   let budgetDenied=false,providerFailed=false;
   for(const m of pool){
     if((s.cooldowns()[provider(m.id)]??0)>Date.now())continue;
     const reservation=s.reserve(g,m);if(!reservation){budgetDenied=true;continue;}
     s.event(g,"model-start",role+" "+m.id);
     let r:RunResult;
-    try{r=await runner("opencode",["run","--format","json","--model",m.id,"--agent",role==="review"||g.mode==="answer"?"plan":"build","--dir",g.workspace,prompt],g.workspace,g.config.timeoutMs);}
+    try{r=await runner("opencode",["run","--format","json","--model",m.id,"--agent",readonly||role==="review"||g.mode==="answer"?"plan":"build","--dir",g.workspace,prompt],g.workspace,g.config.timeoutMs);}
     catch(e){return {kind:"failed",text:"Could not launch OpenCode: "+String(e)};}
     const ev=r.events??parseEvents(r.output);
     if(ev.accounted)s.reconcile(reservation,ev.cost);
@@ -170,12 +175,13 @@ export async function advance(s:Store,g:Goal,runner: typeof run = run):Promise<G
   if(g.status==="waiting-ci"&&g.nextAt<=Date.now()&&g.delivery){
     try{
       const ci=await observeCI(g.delivery,g.workspace,runner);
-      g.status=ci==="passed"?(g.draftDelivery?"draft-ci-passed":"pr-verified"):ci==="failed"?"blocked-ci":"waiting-ci";
+      g.status=ci==="passed"?(g.draftDelivery?"draft-ci-passed":g.mission&&g.config.singleProviderPilot?"pr-verified-pilot":"pr-verified"):ci==="failed"?"blocked-ci":"waiting-ci";
       g.nextAt=Date.now()+30000;s.put(g);
       if(ci!=="pending")s.event(g,g.status,g.delivery.pr??"");
     }catch(e){g.status="blocked";g.feedback=String(e);s.put(g);s.event(g,"delivery-blocked",g.feedback);}
     return g;
   }
+  if(g.mission&&!g.draftDelivery&&g.delivery)return advanceMission(s,g,runner,(role,prompt,exclude,readonly,escalate)=>invoke(s,g,role,prompt,exclude,runner,readonly,escalate));
   if(g.status==="running"){g.status="blocked";s.event(g,"interrupted","Reconcile workspace before retrying.");s.put(g);return g;}
   if(!["queued","waiting-provider"].includes(g.status)||g.nextAt>Date.now())return g;
   if(g.draftDelivery&&g.status==="queued"&&g.delivery){
