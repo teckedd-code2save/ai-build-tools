@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { ALL_SKILLS } from "../constants.js";
 import { installSkills } from "../setup/skill-writer.js";
+import { isolationProbe } from "../loop/isolation.js";
 import { launchTui } from "../loop/tui.js";
 import { Store, submit, advance, run, runtimeId } from "../loop/core.js";
 
@@ -22,7 +23,8 @@ export function registerLoopCommand(program:Command){
     const version=await run("opencode",["--version"],workspace,15000);
     if(version.code!==0||version.timedOut)throw new Error("OpenCode version check failed.");
     console.log("OpenCode CLI detected: "+version.output.trim().slice(0,120));
-    console.log("Provider authentication, budget controls and MCP access require separate live checks.");
+    await isolationProbe(run,workspace);
+    console.log("Strict worker isolation probe passed. Provider authentication and MCP access require separate live checks.");
   });
   loop.command("run <objective>").requiredOption("--workspace <path>","Authorized isolated checkout").requiredOption("--config <path>","Trusted JSON policy outside checkout").action((objective:string,o:{workspace:string;config:string})=>{
     const s=new Store();console.log(JSON.stringify(submit(s,objective,o.workspace,o.config),null,2));
@@ -31,7 +33,7 @@ export function registerLoopCommand(program:Command){
   loop.command("usage").action(()=>{const s=new Store();try{console.log(JSON.stringify(s.usage(),null,2));}finally{s.db.close();}});
   loop.command("history <id>").action((id:string)=>{const s=new Store();try{console.log(JSON.stringify(s.history(id),null,2));}finally{s.db.close();}});
   loop.command("retry <id>").action((id:string)=>{
-    const s=new Store();s.claim();try{const g=s.get(id);if(["verified-local","verified-pilot"].includes(g.status))throw new Error("Already verified.");g.status="queued";g.nextAt=0;s.put(g);}finally{s.release();}
+    const s=new Store();s.claim();try{const g=s.get(id);if(!["blocked","waiting-budget","waiting-provider"].includes(g.status)||g.mission?.inflight==="model"||g.feedback.includes("Interrupted model call"))throw new Error("Already verified.");g.status="queued";g.nextAt=0;s.put(g);}finally{s.release();}
   });
   loop.command("start").option("--once","Process one eligible objective").action(async(o:{once?:boolean})=>{
     const s=new Store();s.claim();let stopping=false;console.log("Worker runtime "+runtimeId().slice(0,12));

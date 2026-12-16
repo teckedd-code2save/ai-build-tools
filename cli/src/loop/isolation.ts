@@ -1,0 +1,91 @@
+import { existsSync, realpathSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, statSync } from "node:fs";
+import { homedir,tmpdir } from "node:os";
+import { join,delimiter,resolve } from "node:path";
+import type { run,RunResult } from "./core.js";
+
+export type IsolationMode="strict"|"pilot";
+const PROVIDER_ENV:Record<string,string>={deepseek:"DEEPSEEK_API_KEY",google:"GOOGLE_GENERATIVE_AI_API_KEY",openai:"OPENAI_API_KEY",anthropic:"ANTHROPIC_API_KEY"};
+export function providerCredential(id:string,env:NodeJS.ProcessEnv,stored:unknown):{type:"api";key:string}|undefined{
+  if(!/^[a-z0-9-]+$/.test(id))return undefined;
+  const key=PROVIDER_ENV[id]&&env[PROVIDER_ENV[id]];
+  if(key)return {type:"api",key};
+  if(stored&&typeof stored==="object"&&Object.hasOwn(stored,id)){
+    const entry=(stored as Record<string,unknown>)[id];
+    if(entry&&typeof entry==="object"&&"type" in entry&&entry.type==="api"&&"key" in entry&&typeof entry.key==="string"&&entry.key)return {type:"api",key:entry.key};
+  }
+  return undefined;
+}
+function executable(name:string):string{
+  for(const dir of (process.env.PATH??"").split(delimiter)){
+    if(!dir.startsWith("/"))continue;
+    const path=join(dir,name);
+    if(existsSync(path)&&statSync(path).isFile()&&(statSync(path).mode&0o111))return realpathSync(path);
+  }
+  throw new Error("Required executable unavailable: "+name);
+}
+const insideSystem=(p:string)=>["/usr/","/bin/","/lib/","/lib64/"].some(x=>p.startsWith(x));
+function bwrapPath(){
+  if(process.platform!=="linux")throw new Error("Strict missions require a Linux bubblewrap worker.");
+  for(const path of ["/usr/bin/bwrap","/bin/bwrap"])if(existsSync(path))return path;
+  throw new Error("Strict isolation unavailable: install bubblewrap on the worker and run /doctor. No unsafe fallback.");
+}
+export function sandboxArgs(workspace:string,scratch:string,network:boolean,model:boolean,opencode?:string,nodeRoot?:string):string[]{
+  const args=["--unshare-all",...(network?["--share-net"]:[]),"--die-with-parent","--new-session","--cap-drop","ALL","--clearenv","--proc","/proc","--dev","/dev","--tmpfs","/tmp","--dir","/run","--dir","/etc","--dir","/home","--dir","/forge-bin"];
+  for(const p of ["/usr","/bin","/sbin","/lib","/lib64","/etc/ssl/certs","/etc/resolv.conf","/etc/hosts","/etc/nsswitch.conf","/etc/ld.so.cache"]){
+    if(existsSync(p))args.push("--ro-bind",p,p);
+  }
+  args.push("--bind",workspace,"/workspace","--ro-bind",join(workspace,".git"),"/workspace/.git","--bind",scratch,"/home/forge");
+  if(opencode&&!insideSystem(opencode))args.push("--ro-bind",opencode,"/forge-bin/opencode");
+  if(nodeRoot)args.push("--ro-bind",nodeRoot,"/forge-node");
+  args.push("--setenv","PATH","/forge-bin:"+ (nodeRoot?"/forge-node/bin:":"")+"/usr/local/bin:/usr/bin:/bin",
+    "--setenv","HOME","/home/forge","--setenv","XDG_DATA_HOME","/home/forge/.local/share","--setenv","XDG_CONFIG_HOME","/home/forge/.config","--setenv","XDG_CACHE_HOME","/home/forge/.cache","--setenv","GIT_CONFIG_NOSYSTEM","1","--setenv","GIT_CONFIG_GLOBAL","/dev/null","--setenv","LANG","C.UTF-8","--setenv","CI","1","--setenv","TMPDIR","/tmp");
+  if(model)args.push("--setenv","OPENCODE_DISABLE_PROJECT_CONFIG","1","--setenv","OPENCODE_DISABLE_AUTOUPDATE","1");
+  return args.concat("--chdir","/workspace","--");
+}
+function nodeRuntime():string|undefined{
+  const path=executable("node");
+  if(insideSystem(path))return undefined;
+  // Permit the installed NVM Node distribution, not the user's home.
+  const prefix=path.match(/^(.*\/\.nvm\/versions\/node\/v[0-9.]+)\/bin\/node$/)?.[1];
+  if(!prefix)throw new Error("Strict mode requires system Node or a standard NVM installation.");
+  return prefix;
+}
+function workspacePath(workspace:string){
+  const root=realpathSync(workspace),git=join(root,".git");
+  if(!statSync(git).isDirectory()||realpathSync(git)!==git)throw new Error("Strict mode requires a dedicated clone, not a Git worktree or symlink.");
+  if(root==="/"||root===homedir())throw new Error("Unsafe workspace root.");
+  return root;
+}
+export async function isolatedRun(runner:typeof run,command:string,args:string[],workspace:string,timeout:number,options:{network?:boolean;provider?:string;readonly?:boolean}={}):Promise<RunResult>{
+  const bwrap=bwrapPath(),root=workspacePath(workspace),scratch=mkdtempSync(join(tmpdir(),"forge-isolated-"));
+  try{
+    const model=command==="opencode";let opencode:string|undefined;
+    if(model){
+      opencode=executable("opencode");
+      if(!insideSystem(opencode)){
+        // The standalone executable can be bound without exposing a home or global node_modules tree.
+        const magic=readFileSync(opencode).subarray(0,4);
+        if(!magic.equals(Buffer.from([0x7f,0x45,0x4c,0x46])))throw new Error("Install the standalone Linux OpenCode binary for strict mode.");
+      }
+      const authPath=join(process.env.XDG_DATA_HOME??join(homedir(),".local","share"),"opencode","auth.json");
+      let stored:unknown;if(existsSync(authPath))stored=JSON.parse(readFileSync(authPath,"utf8"));
+      const id=options.provider??"";
+      const credential=providerCredential(id,process.env,stored);
+      if(!credential)throw new Error("Strict mode needs a scoped API key for provider "+id+". OAuth or account credentials are not copied.");
+      const authDir=join(scratch,".local/share/opencode");mkdirSync(authDir,{recursive:true,mode:0o700});
+      writeFileSync(join(authDir,"auth.json"),JSON.stringify({[id]:credential}),{mode:0o600});
+      const cfgDir=join(scratch,".config/opencode");mkdirSync(cfgDir,{recursive:true,mode:0o700});
+      writeFileSync(join(cfgDir,"opencode.json"),JSON.stringify({permission:{external_directory:"deny",edit:options.readonly?"deny":"allow",bash:options.readonly?"deny":"allow"},mcp:{}}),{mode:0o600});
+    }
+    const mapped=args.map((a,i)=>i>0&&args[i-1]==="--dir"&&a===workspace?"/workspace":a);
+    const mount=sandboxArgs(root,scratch,options.network===true,model,opencode,nodeRuntime());
+    // Read-only review/planning cannot write the checkout, even if project permissions are overridden.
+    if(options.readonly){const i=mount.indexOf("--bind");mount[i]="--ro-bind";}
+    const executablePath=model?(insideSystem(opencode!)?opencode!:"/forge-bin/opencode"):command;
+    return await runner(bwrap,[...mount,executablePath,...mapped],root,timeout);
+  }finally{rmSync(scratch,{recursive:true,force:true});}
+}
+export async function isolationProbe(runner:typeof run,workspace:string){
+  const r=await isolatedRun(runner,"/bin/sh",["-c","test \"$HOME\" = /home/forge && test ! -e /run/docker.sock && test -d /workspace/.git && test -z \"$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN\" && ! touch /workspace/.git/forge-probe"],resolve(workspace),15000);
+  if(r.code!==0||r.timedOut)throw new Error("Strict isolation probe failed; host namespaces or toolchain unavailable.");
+}

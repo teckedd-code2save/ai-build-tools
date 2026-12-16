@@ -9,8 +9,10 @@ import { changedFiles, deliverRepository, observeCI, type RepositoryTarget } fro
 
 import { advanceMission, type Mission } from "./mission.js";
 
+import { isolatedRun, type IsolationMode } from "./isolation.js";
+
 export type Model = { id: string; reserveUsd: number; roles: ("build" | "review")[] };
-export type Config = { models: Model[]; monthlyUsd: number; objectiveUsd: number; maxAttempts: number; timeoutMs: number; checks: string[][]; singleProviderPilot?: boolean };
+export type Config = { models: Model[]; monthlyUsd: number; objectiveUsd: number; maxAttempts: number; timeoutMs: number; checks: string[][]; singleProviderPilot?: boolean; isolation?: IsolationMode; browserChecks?: string[][]; setup?: string[][] };
 export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; delivery?: RepositoryTarget; review?: { builder: string; checks: string[]; files?: string[] }; draftDelivery?: boolean; mission?: Mission };
 export type ParsedEvents = { text: string; error: string; cost: number; accounted: boolean; toolCalls: number; toolErrors: number };
 export type RunResult = { code: number; output: string; timedOut: boolean; events?: ParsedEvents };
@@ -30,6 +32,8 @@ export function validateConfig(c: Config): Config {
       !Number.isInteger(c.maxAttempts)||c.maxAttempts<1||c.maxAttempts>10 ||
       !Number.isInteger(c.timeoutMs)||c.timeoutMs<1000||c.timeoutMs>3600000 ||
       !Array.isArray(c.checks)||!c.checks.length||c.checks.some(a=>!Array.isArray(a)||!a.length||a.some(s=>typeof s!=="string"||!s))) throw new Error("Invalid Forge Loop config; see docs/forge-loop.md.");
+  for(const commands of [c.setup,c.browserChecks])if(commands!==undefined&&(!Array.isArray(commands)||commands.length>12||commands.some(a=>!Array.isArray(a)||!a.length||a.some(x=>typeof x!=="string"||!x))))throw new Error("Invalid trusted setup/browser checks.");
+  if(c.isolation!==undefined&&c.isolation!=="strict"&&c.isolation!=="pilot")throw new Error("Invalid isolation policy.");
   if(c.singleProviderPilot!==true&&!c.models.some(b=>b.roles.includes("build")&&c.models.some(r=>r.roles.includes("review")&&provider(b.id)!==provider(r.id))))throw new Error("An independent review provider is required.");
   return c;
 }
@@ -139,7 +143,10 @@ async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude
     const reservation=s.reserve(g,m);if(!reservation){budgetDenied=true;continue;}
     s.event(g,"model-start",role+" "+m.id);
     let r:RunResult;
-    try{r=await runner("opencode",["run","--format","json","--model",m.id,"--agent",readonly||role==="review"||g.mode==="answer"?"plan":"build","--dir",g.workspace,prompt],g.workspace,g.config.timeoutMs);}
+    try{
+      const args=["run","--format","json","--model",m.id,"--agent",readonly||role==="review"||g.mode==="answer"?"plan":"build","--dir",g.workspace,prompt];
+      r=g.mission&&g.config.isolation!=="pilot"?await isolatedRun(runner,"opencode",args,g.workspace,g.config.timeoutMs,{network:true,provider:provider(m.id),readonly:readonly||role==="review"}):await runner("opencode",args,g.workspace,g.config.timeoutMs);
+    }
     catch(e){return {kind:"failed",text:"Could not launch OpenCode: "+String(e)};}
     const ev=r.events??parseEvents(r.output);
     if(ev.accounted)s.reconcile(reservation,ev.cost);
@@ -156,7 +163,7 @@ async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude
 }
 function pause(s:Store,g:Goal,result:Outcome){
   g.status=result.kind==="wait"?"waiting-provider":result.kind==="budget"?"waiting-budget":"blocked";
-  g.nextAt=result.kind==="wait"?Date.now()+15*60_000:0;s.put(g);s.event(g,g.status,result.text);
+  g.feedback=result.text;g.nextAt=result.kind==="wait"?Date.now()+15*60_000:0;s.put(g);s.event(g,g.status,result.text);
 }
 // The model evaluates code only; delivery is a later supervisor-owned stage.
 export function parseReview(text:string):{pass:boolean;feedback:string}|null{
