@@ -18,8 +18,8 @@ export const provider = (id: string) => id.split("/")[0];
 export function unavailable(message: string): boolean {
   return /(?:\b(?:401|402|403|429|502|503|504)\b|rate.limit|quota|subscription|insufficient.{0,20}(?:credit|balance)|payment.required|provider.{0,30}(?:unavailable|error)|authentication|capacity|overload)/i.test(message);
 }
-export function candidates(models: Model[], role: "build"|"review", cooldown: Record<string,number>, now: number, exclude?: string): Model[] {
-  return models.filter(m => m.roles.includes(role) && (cooldown[provider(m.id)] ?? 0) <= now && (!exclude || provider(m.id) !== exclude));
+export function candidates(models: Model[], role: "build"|"review", cooldown: Record<string,number>, now: number, exclude?: string|string[]): Model[] {
+  return models.filter(m => m.roles.includes(role) && (cooldown[provider(m.id)] ?? 0) <= now && (!exclude || !(Array.isArray(exclude)?exclude:[exclude]).includes(provider(m.id))));
 }
 export function validateConfig(c: Config): Config {
   if (!c || !Array.isArray(c.models) || c.models.length < (c.singleProviderPilot===true?1:2) || c.models.length > 3 ||
@@ -131,7 +131,7 @@ export function submitAnswer(store:Store,objective:string,workspace:string,confi
   return submit(store,objective,workspace,configPath,{mode:"answer"});
 }
 export type Outcome={kind:"ok"|"wait"|"budget"|"failed";text:string;model?:Model};
-async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude?:string, runner: typeof run = run, readonly=false, escalate=false):Promise<Outcome>{
+async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude?:string|string[], runner: typeof run = run, readonly=false, escalate=false):Promise<Outcome>{
   const pool=candidates(g.config.models,role,s.cooldowns(),Date.now(),exclude);if(escalate)pool.reverse();
   let budgetDenied=false,providerFailed=false;
   for(const m of pool){

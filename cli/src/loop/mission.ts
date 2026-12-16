@@ -7,9 +7,9 @@ export type Task=TaskSpec&{status:"pending"|"verified";attempts:number;reviewAtt
 export type Mission={phase:"plan"|"build"|"checks"|"review"|"final-checks"|"final-review"|"delivery";tasks:Task[];base?:string;revision?:string;parent?:string;active?:string;planAttempts:number;finalAttempts:number;deliveryAttempts:number;checks?:string[];inflight?:"model"|"check"|"delivery";reviewers?:string[]};
 export const newMission=():Mission=>({phase:"plan",tasks:[],planAttempts:0,finalAttempts:0,deliveryAttempts:0});
 type Runner=typeof run;
-type ModelCall=(role:"build"|"review",prompt:string,exclude?:string,readonly?:boolean,escalate?:boolean)=>Promise<Outcome>;
+type ModelCall=(role:"build"|"review",prompt:string,exclude?:string|string[],readonly?:boolean,escalate?:boolean)=>Promise<Outcome>;
 const validSha=(s:string)=>/^[0-9a-f]{40,64}$/.test(s);
-const forbidden=(p:string)=>p.startsWith(".opencode/skills/")||p.split("/").some(v=>/^(?:\.env(?:\.|$)|id_rsa|id_ed25519)$|\.(?:pem|p12|key)$/i.test(v));
+const forbidden=(p:string)=>p.startsWith(".opencode/skills/")||p.split("/").some(v=>/^(?:\.env(?:\.|$)|id_rsa(?:$|\.)|id_ed25519(?:$|\.))|\.(?:pem|p12|key)$/i.test(v));
 const validText=(v:unknown,n:number):v is string=>typeof v==="string"&&v.trim().length>0&&v.length<=n;
 export function parsePlan(raw:string):TaskSpec[]|null{
   let value:unknown;
@@ -83,7 +83,7 @@ export async function advanceMission(s:Store,g:Goal,runner:Runner,call:ModelCall
   const stop=(feedback:string,kind="mission-blocked")=>{g.status="blocked";g.feedback=feedback;delete m.inflight;s.put(g);s.event(g,kind,feedback);return g;};
   const queue=()=>{g.status="queued";g.nextAt=0;delete m.inflight;s.put(g);return g;};
   const mark=(kind:string,detail:string)=>{s.put(g);s.event(g,kind,detail);};
-  const callModel=async(role:"build"|"review",prompt:object,exclude?:string,readonly=false,escalate=false)=>{
+  const callModel=async(role:"build"|"review",prompt:object,exclude?:string|string[],readonly=false,escalate=false)=>{
     m.inflight="model";g.status="running";s.put(g);
     const r=await call(role,JSON.stringify(prompt),exclude,readonly,escalate);
     delete m.inflight;
@@ -153,8 +153,7 @@ export async function advanceMission(s:Store,g:Goal,runner:Runner,call:ModelCall
       const excluded=final?builders:task?.builder?[task.builder]:[];
       const allowed=g.config.models.filter(x=>x.roles.includes("review")&&(g.config.singleProviderPilot||!excluded.includes(provider(x.id))));
       if(!allowed.length)return stop("No independent reviewer eligible for this checkpoint.");
-      const exclude=!g.config.singleProviderPilot&&excluded.length===1?excluded[0]:undefined;
-      if(!g.config.singleProviderPilot&&excluded.length>1)return stop("Final review needs a provider independent of all builders; configure a dedicated reviewer.");
+      const exclude=g.config.singleProviderPilot?undefined:excluded.filter((x):x is string=>typeof x==="string");
       const r=await callModel("review",{phase:final?"final integration review":"task review",objective:final?g.objective:task!.objective,acceptance:final?m.tasks.map(t=>({id:t.id,acceptance:t.acceptance,revision:t.revision})):task!.acceptance,base:final?m.base:m.parent,revision:m.revision,checks:final?m.checks:task!.checks,instruction:"Inspect actual committed changes against the stated base and acceptance criteria. Do not edit, push or demand a PR; delivery occurs after review. Return one JSON object with boolean pass and string feedback. Reject missing tests or implementation evidence."},exclude,true);
       if(r.kind!=="ok")return g;
       if(final)m.finalAttempts++;else task!.reviewAttempts++;
