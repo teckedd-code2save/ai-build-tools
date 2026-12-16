@@ -3,13 +3,15 @@ import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { changedFiles, deliverRepository, observeCI, type RepositoryTarget } from "./delivery.js";
 
 export type Model = { id: string; reserveUsd: number; roles: ("build" | "review")[] };
 export type Config = { models: Model[]; monthlyUsd: number; objectiveUsd: number; maxAttempts: number; timeoutMs: number; checks: string[][]; singleProviderPilot?: boolean };
 export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; delivery?: RepositoryTarget; review?: { builder: string; checks: string[]; files?: string[] }; draftDelivery?: boolean };
-export type RunResult = { code: number; output: string; timedOut: boolean };
+export type ParsedEvents = { text: string; error: string; cost: number; accounted: boolean; toolCalls: number; toolErrors: number };
+export type RunResult = { code: number; output: string; timedOut: boolean; events?: ParsedEvents };
 export const provider = (id: string) => id.split("/")[0];
 export function unavailable(message: string): boolean {
   return /(?:\b(?:401|402|403|429|502|503|504)\b|rate.limit|quota|subscription|insufficient.{0,20}(?:credit|balance)|payment.required|provider.{0,30}(?:unavailable|error)|authentication|capacity|overload)/i.test(message);
@@ -33,30 +35,45 @@ export function run(command: string, args: string[], cwd: string, timeout: numbe
   return new Promise((resolveRun,reject)=>{
     const child=spawn(command,args,{cwd,stdio:["ignore","pipe","pipe"],shell:false,detached:process.platform!=="win32"});
     let output="",timedOut=false;
+    const stdoutDecoder=new StringDecoder("utf8"),stderrDecoder=new StringDecoder("utf8");
+    const parser=createEventParser();
     const stop=(signal:NodeJS.Signals)=>{try{if(process.platform!=="win32"&&child.pid)process.kill(-child.pid,signal);else child.kill(signal);}catch{/* already gone */}};
     let kill:ReturnType<typeof setTimeout>|undefined;
     const timer=setTimeout(()=>{timedOut=true;stop("SIGTERM");kill=setTimeout(()=>stop("SIGKILL"),2000);},timeout);
     const interrupt=()=>{timedOut=true;stop("SIGTERM");kill=setTimeout(()=>stop("SIGKILL"),2000);};
     process.once("SIGINT",interrupt);process.once("SIGTERM",interrupt);
     const cleanup=()=>{clearTimeout(timer);clearTimeout(kill);process.removeListener("SIGINT",interrupt);process.removeListener("SIGTERM",interrupt);};
-    const consume=(b:Buffer)=>{const s=b.toString();output=(output+s).slice(-64000);onData?.(s);};
-    child.stdout.on("data",consume);child.stderr.on("data",consume);
+    const consume=(s:string,isStdout:boolean)=>{if(!s)return;if(isStdout)parser.push(s);output=(output+s).slice(-64000);onData?.(s);};
+    child.stdout.on("data",(b:Buffer)=>consume(stdoutDecoder.write(b),true));child.stderr.on("data",(b:Buffer)=>consume(stderrDecoder.write(b),false));
     child.once("error",e=>{cleanup();reject(e);});
-    child.once("close",code=>{cleanup();resolveRun({code:code??1,output,timedOut});});
+    child.once("close",code=>{cleanup();consume(stdoutDecoder.end(),true);consume(stderrDecoder.end(),false);resolveRun({code:code??1,output,timedOut,events:parser.finish()});});
   });
 }
-export function parseEvents(output:string) {
-  let text="",error="",cost=0,accounted=false,toolCalls=0,toolErrors=0;
-  for(const line of output.split(/\r?\n/)){
+export function createEventParser(){
+  let buffer="",text="",error="",cost=0,accounted=false,toolCalls=0,toolErrors=0;
+  const handle=(line:string)=>{
     try {
       const e=JSON.parse(line);
-      if(e.type==="text"&&typeof e.part?.text==="string")text+=e.part.text;
+      if(e.type==="text"&&typeof e.part?.text==="string")text=(text+e.part.text).slice(-64000);
       if(e.type==="tool_use"){toolCalls++;if(e.part?.state?.status==="error")toolErrors++;}
-      if(e.type==="error")error+=JSON.stringify(e.error??e);
+      if(e.type==="error")error=(error+JSON.stringify(e.error??e)).slice(-64000);
       if(e.type==="step_finish"&&typeof e.part?.cost==="number"&&Number.isFinite(e.part.cost)&&e.part.cost>=0){cost+=e.part.cost;accounted=true;}
     }catch{/* CLI diagnostics, not an event */}
-  }
-  return {text,error,cost,accounted,toolCalls,toolErrors};
+  };
+  return {
+    push(chunk:string){
+      buffer+=chunk;
+      let index:number;
+      while((index=buffer.indexOf("\n"))>=0){handle(buffer.slice(0,index).replace(/\r$/,""));buffer=buffer.slice(index+1);}
+    },
+    finish():ParsedEvents{
+      if(buffer.trim()){handle(buffer.replace(/\r$/,""));buffer="";}
+      return {text,error,cost,accounted,toolCalls,toolErrors};
+    }
+  };
+}
+export function parseEvents(output:string) {
+  const parser=createEventParser();parser.push(output);return parser.finish();
 }
 export class Store {
   db:DatabaseSync;
@@ -119,9 +136,9 @@ async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude
     let r:RunResult;
     try{r=await runner("opencode",["run","--format","json","--model",m.id,"--agent",role==="review"||g.mode==="answer"?"plan":"build","--dir",g.workspace,prompt],g.workspace,g.config.timeoutMs);}
     catch(e){return {kind:"failed",text:"Could not launch OpenCode: "+String(e)};}
-    const ev=parseEvents(r.output);
+    const ev=r.events??parseEvents(r.output);
     if(ev.accounted)s.reconcile(reservation,ev.cost);
-    if(g.mode!=="answer")s.event(g,"model-tools",role+": "+ev.toolCalls+" tool events; "+ev.toolErrors+" reported tool errors (retained output)");
+    if(g.mode!=="answer")s.event(g,"model-tools",role+": "+ev.toolCalls+" tool events; "+ev.toolErrors+" reported tool errors");
     if(r.timedOut)return {kind:"failed",text:"Agent timed out or interrupted; inspect workspace before resuming."};
     if((r.code!==0||ev.error)&&unavailable(ev.error||r.output)){
       s.cool(m.id);s.event(g,"provider-unavailable",m.id);providerFailed=true;continue;
