@@ -30,7 +30,7 @@ export async function changedFiles(target:RepositoryTarget,workspace:string,runn
   const paths=[...await get(["diff","--name-only","-z","origin/"+target.base,"--",".",":(exclude).opencode/skills/**"]),...await get(["ls-files","--others","--exclude-standard","-z","--",".",":(exclude).opencode/skills/**"])];
   return [...new Set(paths)].filter(p=>!p.startsWith(".opencode/skills/")).sort();
 }
-export async function deliverRepository(target:RepositoryTarget,workspace:string,objective:string,runner:typeof run=run):Promise<RepositoryTarget>{
+export async function deliverRepository(target:RepositoryTarget,workspace:string,objective:string,runner:typeof run=run,draft=false):Promise<RepositoryTarget>{
   if(!validRepository(target.repo)||!/^forge-loop\/[a-f0-9-]+$/.test(target.branch))throw new Error("Unapproved delivery target.");
   const execute=async(cmd:string,args:string[])=>{
     const r=await runner(cmd,args,workspace,120000);
@@ -56,7 +56,7 @@ export async function deliverRepository(target:RepositoryTarget,workspace:string
   if(existing.code===0&&!existing.timedOut){
     const p=JSON.parse(existing.output);if(p.state!=="OPEN"||p.headRefOid!==sha)throw new Error("Existing pull request does not match delivered revision.");pr=p.url;
   }else{
-    pr=await execute("gh",["pr","create","--repo",target.repo,"--head",target.branch,"--base",target.base,"--title",objective.replace(/[\r\n]/g," ").slice(0,100),"--body","Forge Loop objective. Local checks and model review completed; CI and human review remain required."]);
+    pr=await execute("gh",["pr","create","--repo",target.repo,"--head",target.branch,"--base",target.base,"--title",objective.replace(/[\r\n]/g," ").slice(0,100),"--body",draft?"Forge Loop recovered implementation. Local checks passed; model review is unresolved. Human review is required; do not merge as verified.":"Forge Loop objective. Local checks and model review completed; CI and human review remain required.",...(draft?["--draft"]:[])]);
   }
   if(!pr.startsWith("https://github.com/"+target.repo+"/pull/"))throw new Error("Could not verify pull request URL.");
   return {...target,sha,pr};
