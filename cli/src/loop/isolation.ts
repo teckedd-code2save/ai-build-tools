@@ -45,6 +45,9 @@ export function sandboxArgs(workspace:string,scratch:string,network:boolean,mode
 }
 // Only retry the harmless namespace probe, never a model, setup or test command.
 export async function selectProcMode(probe:(mode:ProcMode)=>Promise<RunResult>):Promise<ProcMode>{
+  if(process.env.FORGE_FORCE_EMPTY_PROC==="1"){
+    const nested=await probe("empty");if(nested.code!==0||nested.timedOut)throw new Error("Strict empty-proc namespace probe failed: "+nested.output.slice(-1000));return "empty";
+  }
   const standard=await probe("private");
   if(standard.code===0&&!standard.timedOut)return "private";
   if(standard.timedOut||!/can't mount proc on \/proc: (?:operation not permitted|permission denied)/i.test(standard.output))throw new Error("Strict namespace probe failed: "+standard.output.slice(-1000));
@@ -56,7 +59,7 @@ function nodeRuntime():string|undefined{
   const path=executable("node");
   if(insideSystem(path))return undefined;
   // Permit the installed NVM Node distribution, not the user's home.
-  const prefix=path.match(/^(.*\/\.nvm\/versions\/node\/v[0-9.]+)\/bin\/node$/)?.[1];
+  const prefix=path.match(/^(.*\/\.nvm\/versions\/node\/v[0-9.]+)\/bin\/node$/)?.[1]??path.match(/^(\/opt\/hostedtoolcache\/node\/[0-9.]+\/(?:x64|arm64))\/bin\/node$/)?.[1];
   if(!prefix)throw new Error("Strict mode requires system Node or a standard NVM installation.");
   return prefix;
 }
@@ -66,7 +69,7 @@ function workspacePath(workspace:string){
   if(root==="/"||root===homedir())throw new Error("Unsafe workspace root.");
   return root;
 }
-export async function isolatedRun(runner:typeof run,command:string,args:string[],workspace:string,timeout:number,options:{network?:boolean;provider?:string;readonly?:boolean;diagnostic?:boolean}={}):Promise<RunResult>{
+export async function isolatedRun(runner:typeof run,command:string,args:string[],workspace:string,timeout:number,options:{network?:boolean;provider?:string;readonly?:boolean;diagnostic?:boolean;fixtureUrl?:string}={}):Promise<RunResult>{
   const bwrap=bwrapPath(),root=workspacePath(workspace),scratch=mkdtempSync(join(tmpdir(),"forge-isolated-"));
   try{
     const model=command==="opencode";let opencode:string|undefined;
@@ -80,12 +83,12 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
       const authPath=join(process.env.XDG_DATA_HOME??join(homedir(),".local","share"),"opencode","auth.json");
       let stored:unknown;if(existsSync(authPath))stored=JSON.parse(readFileSync(authPath,"utf8"));
       const id=options.provider??"";
-      const credential=providerCredential(id,process.env,stored);
+      const credential=options.fixtureUrl?{type:"api",key:"forge-ci-not-a-real-key"}:providerCredential(id,process.env,stored);
       if(!credential&&!options.diagnostic)throw new Error("Strict mode needs a scoped API key for provider "+id+". OAuth or account credentials are not copied.");
       const authDir=join(scratch,".local/share/opencode");mkdirSync(authDir,{recursive:true,mode:0o700});
       writeFileSync(join(authDir,"auth.json"),JSON.stringify(credential?{[id]:credential}:{}),{mode:0o600});
       const cfgDir=join(scratch,".config/opencode");mkdirSync(cfgDir,{recursive:true,mode:0o700});
-      writeFileSync(join(cfgDir,"opencode.json"),JSON.stringify({permission:{external_directory:"deny",edit:options.readonly?"deny":"allow",bash:options.readonly?"deny":"allow"},mcp:{}}),{mode:0o600});
+      writeFileSync(join(cfgDir,"opencode.json"),JSON.stringify({permission:{external_directory:"deny",edit:options.readonly?"deny":"allow",bash:options.readonly?"deny":"allow"},mcp:{},...(options.fixtureUrl?{provider:{fixture:{npm:"@ai-sdk/openai-compatible",name:"Forge CI fixture",options:{baseURL:options.fixtureUrl,apiKey:"forge-ci-not-a-real-key"},models:{smoke:{name:"Smoke"}}}},model:"fixture/smoke",small_model:"fixture/smoke",autoupdate:false}: {})}),{mode:0o600});
     }
     const mapped=args.map((a,i)=>i>0&&args[i-1]==="--dir"&&a===workspace?"/workspace":a);
     const nodeRoot=nodeRuntime();
@@ -130,4 +133,12 @@ export async function modelRuntimeProbe(runner:typeof run,workspace:string){
   const help=await isolatedRun(runner,"opencode",["run","--help"],base,15000,{network:true,readonly:true,diagnostic:true});
   if(help.code!==0||help.timedOut||!help.output.includes("--format"))throw new Error("Isolated OpenCode run initialization failed: "+runtimeDiagnostic(help));
   return "Isolated OpenCode executable and run command available; no model called.";
+}
+
+export async function runtimeSmoke(runner:typeof run,workspace:string,url:string){
+  const u=new URL(url);
+  if(u.protocol!=="http:"||u.hostname!=="127.0.0.1"||!u.port||u.pathname!=="/v1"||u.username||u.password||u.search||u.hash)throw new Error("Fixture must use local loopback HTTP /v1.");
+  const r=await isolatedRun(runner,"opencode",["run","--format","json","--model","fixture/smoke","--agent","plan","--dir",workspace,"Return one JSON task."],workspace,90000,{network:true,readonly:true,diagnostic:true,provider:"fixture",fixtureUrl:url});
+  if(r.code!==0||r.timedOut||!r.events?.text.includes("CI-only runtime smoke"))throw new Error("Real isolated fixture failed: "+runtimeDiagnostic(r)+"\nFixture-only output: "+r.output.slice(-3000));
+  return "Real isolated model fixture passed.";
 }

@@ -1,0 +1,55 @@
+name: Forge real runtime
+on:
+  pull_request:
+    paths:
+      - 'cli/**'
+      - '.github/workflows/forge-runtime.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: forge-runtime-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  runtime:
+    name: OpenCode 1.19.5 / ${{ matrix.proc }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        proc: [private, empty]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.3'
+          cache: npm
+          cache-dependency-path: cli/package-lock.json
+      - name: Install Bubblewrap and real OpenCode
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+          mkdir -p "$RUNNER_TEMP/forge-opencode/bin"
+          npm install --prefix "$RUNNER_TEMP/forge-opencode" --no-audit --no-fund opencode-ai@1.19.5
+          binary=$(find "$RUNNER_TEMP/forge-opencode/node_modules" -type f -path '*/bin/opencode' -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print -quit)
+          test -n "$binary"
+          ln -s "$binary" "$RUNNER_TEMP/forge-opencode/bin/opencode"
+          echo "$RUNNER_TEMP/forge-opencode/bin" >> "$GITHUB_PATH"
+      - name: Build Forge
+        working-directory: cli
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Check standalone runtime inside exact Forge sandbox
+        env:
+          FORGE_FORCE_EMPTY_PROC: ${{ matrix.proc == 'empty' && '1' || '0' }}
+        run: |
+          opencode --version
+          test "$(opencode --version)" = "1.19.5"
+          node cli/dist/index.js loop doctor --workspace . --strict
+      - name: Run actual OpenCode in sandbox against local fake provider
+        env:
+          FORGE_FORCE_EMPTY_PROC: ${{ matrix.proc == 'empty' && '1' || '0' }}
+        run: node cli/scripts/runtime-smoke.mjs
