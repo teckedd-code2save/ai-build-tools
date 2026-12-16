@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { candidates, unavailable, parseEvents, createEventParser, run, Store, advance, type Goal, validateConfig } from "../loop/core.js";
+import { candidates, unavailable, parseEvents, createEventParser, run, parseReview, requestDraftDelivery, Store, advance, type Goal, validateConfig } from "../loop/core.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,6 +112,33 @@ describe("delivery evidence gate",()=>{
   });
 });
 
+describe("review phase and recovery",()=>{
+  it("accepts one fenced structured verdict but never guesses from prose or conflicting verdicts",()=>{
+    const fence="\x60\x60\x60";
+    expect(parseReview("Analysis complete.\n"+fence+"json\n"+'{"pass":true,"feedback":"code ready"}'+"\n"+fence)).toEqual({pass:true,feedback:"code ready"});
+    expect(parseReview("Looks good")).toBeNull();
+    expect(parseReview('{"pass":"true","feedback":"ok"}')).toBeNull();
+    expect(parseReview(fence+'{"pass":true,"feedback":"ok"}'+fence+"\n"+fence+'{"pass":false,"feedback":"no"}'+fence)).toBeNull();
+  });
+  it("recovers an exhausted objective as a draft without model calls or a false verified status",async()=>{
+    const dir=mkdtempSync(join(tmpdir(),"forge-draft-"));const s=new Store(dir);
+    try{
+      const g:Goal={id:"draft",objective:"fix code and deliver PR",workspace:dir,config:{models,monthlyUsd:5,objectiveUsd:0,maxAttempts:2,timeoutMs:1000,checks:[["test-command"]]},status:"blocked",attempts:2,feedback:"Invalid reviewer response",nextAt:0,created:Date.now(),delivery:{repo:"owner/repo",base:"main",branch:"forge-loop/abc"}};
+      s.put(g);requestDraftDelivery(s,g);let draft=false;
+      await advance(s,g,async(cmd,args)=>{
+        expect(cmd).not.toBe("opencode");let output="";
+        if(cmd==="git"){if(args[0]==="diff")output="src.ts";if(args[0]==="branch")output="forge-loop/abc";if(args[0]==="remote")output="https://github.com/owner/repo";if(args[0]==="rev-parse")output="sha";if(args[0]==="rev-list")output="1";}
+        if(cmd==="gh"&&args[1]==="view")return {code:1,timedOut:false,output:""};
+        if(cmd==="gh"&&args[1]==="create"){draft=args.includes("--draft");output="https://github.com/owner/repo/pull/42";}
+        return {code:0,timedOut:false,output};
+      });
+      expect(draft).toBe(true);expect(g.status).toBe("waiting-ci");expect(s.usage().goals).toHaveLength(0);
+      g.nextAt=0;await advance(s,g,async()=>({code:0,timedOut:false,output:JSON.stringify({headRefOid:"sha",statusCheckRollup:[{conclusion:"SUCCESS"}]})}));
+      expect(g.status).toBe("draft-ci-passed");
+    }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
 describe("streaming usage reconciliation",()=>{
   it("reconciles streamed events even when output was not retained in full",async()=>{
     const dir=mkdtempSync(join(tmpdir(),"forge-loop-stream-"));
@@ -126,5 +153,23 @@ describe("streaming usage reconciliation",()=>{
       expect(Number(usage.reportedUsd)).toBeCloseTo(0.012);
       expect(Number(usage.reservedOrObservedUsd)).toBeCloseTo(0.02);
     }finally{s.db.close();rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+describe("stdout event isolation",()=>{
+  it("does not mix stderr diagnostics into a partially written stdout event",async()=>{
+    const script='process.stdout.write("{\\"type\\":\\"step_finish\\",");setTimeout(()=>{process.stderr.write("diagnostic\\n");setTimeout(()=>process.stdout.write("\\"part\\":{\\"cost\\":0.03}}\\n"),30)},30);';
+    const result=await run(process.execPath,["-e",script],process.cwd(),5000);
+    expect(result.code).toBe(0);
+    expect(result.events?.cost).toBeCloseTo(0.03);
+    expect(result.output).toContain("diagnostic");
+  });
+  it("bounds retained event text without dropping earlier usage",()=>{
+    const parser=createEventParser();
+    parser.push('{"type":"step_finish","part":{"cost":0.01}}\n');
+    parser.push(JSON.stringify({type:"text",part:{text:"x".repeat(100000)}})+"\n");
+    const r=parser.finish();
+    expect(r.text.length).toBeLessThanOrEqual(64000);
+    expect(r.cost).toBeCloseTo(0.01);
   });
 });
