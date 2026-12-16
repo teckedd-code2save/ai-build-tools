@@ -3,7 +3,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync,
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
-import { Store, submit, submitAnswer, validateConfig, run, requestDraftDelivery, type Model } from "./core.js";
+import { Store, submit, submitAnswer, validateConfig, run, requestDraftDelivery, runtimeId, type Model } from "./core.js";
+import { newMission } from "./mission.js";
 import { connectGitHub } from "./github-auth.js";
 import { prepareRepository, validRepository } from "./delivery.js";
 import { ALL_SKILLS } from "../constants.js";
@@ -14,6 +15,7 @@ const short=(id:string)=>id.slice(0,8);
 export const helpText=[
   "/status              Objectives and their state",
   "/history [id]        Recent activity for an objective",
+  "/mission <objective>  Plan and execute a multi-task GitHub mission",
   "/inspect [id]        Inspect objective feedback and workspace",
   "/deliver-draft <id>  Recover existing work as an unverified draft PR",
   "/restart             Restart idle worker after updating Forge",
@@ -94,6 +96,23 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       say("Worker started.");
     }finally{closeSync(log);}
   }
+  async function ensureWorker(){
+    const expected=runtimeId();
+    if(workerActive(store)&&store.workerRuntime()!==expected){
+      if(store.list().some(g=>["queued","running","delivering","waiting-provider","waiting-ci"].includes(g.status)))throw new Error("Outdated worker has outstanding work; do not enqueue. Resolve existing work before restart.");
+      const row=store.db.prepare("SELECT pid FROM worker WHERE id=1").get();
+      if(row)process.kill(Number(row.pid),"SIGTERM");
+      for(let i=0;i<80&&workerActive(store);i++)await new Promise(r=>setTimeout(r,200));
+      if(workerActive(store))throw new Error("Outdated worker did not stop.");
+      startingUntil=0;
+    }
+    startWorker();
+    for(let i=0;i<80;i++){
+      if(workerActive(store)&&store.workerRuntime()===expected)return;
+      await new Promise(r=>setTimeout(r,200));
+    }
+    throw new Error("Worker runtime handshake failed. No new objective queued. Check worker.log.");
+  }
   function poll(){
     if(busy)return;
     const lines:string[]=[];
@@ -126,12 +145,14 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     if(!text.trim())throw new Error("Enter a question.");
     if(!existsSync(policy))await setupPilot();
     const scratch=join(home,"research");mkdirSync(scratch,{recursive:true,mode:0o700});
-    const g=submitAnswer(store,text,scratch,policy);say("["+short(g.id)+"] Asking model...");startWorker();
+    await ensureWorker();const g=submitAnswer(store,text,scratch,policy);say("["+short(g.id)+"] Asking model...");startWorker();
   }
-  async function engineering(text:string){
+  async function engineering(text:string,planned=false){
     if(!text.trim())throw new Error("Enter an objective.");
     if(!existsSync(policy))await setupPilot();
     loadPolicy();
+    if(planned&&!repository)throw new Error("Select /repo owner/repository before starting a mission.");
+    await ensureWorker();
     let root=workspaceRoot(workspace);
     let target;
     if(repository){
@@ -146,7 +167,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     const cfg=loadPolicy();
     if(cfg.checks.some(c=>c.includes("cli"))&&!existsSync(join(root,"cli","package.json")))throw new Error("Select a trusted policy with checks for this repository using /policy.");
     await installSkills([...ALL_SKILLS],join(root,".opencode","skills"));
-    const g=submit(store,text,root,policy,target?{delivery:target}:{});say("Queued "+short(g.id)+": "+g.objective);startWorker();
+    const g=submit(store,text,root,policy,target?{delivery:target,...(planned?{mission:newMission()}:{})}:{});say("Queued "+short(g.id)+": "+g.objective);startWorker();
   }
   async function interactive(command:string,args:string[],env?:NodeJS.ProcessEnv){
     rl.pause();
@@ -191,17 +212,18 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
   async function handle(input:string){
     const item=parseInput(input);if(!item)return;
     const a=item.argument;
-    if(item.kind==="objective"){if(isEngineeringRequest(a))await engineering(a);else await ask(a);return;}
+    if(item.kind==="objective"){if(isEngineeringRequest(a))await engineering(a,Boolean(repository));else await ask(a);return;}
     switch(item.name){
       case "repo": if(a){if(a==="none")repository="";else{if(!validRepository(a))throw new Error("Use /repo owner/repository.");repository=a;}}say(repository?"GitHub delivery: "+repository+" (PR and CI only)":"Local execution; no GitHub repository selected.");break;
       case "connect": await connect(a);break;
-      case "goal": await engineering(a);break;
+      case "goal": await engineering(a,Boolean(repository));break;
+      case "mission": await engineering(a,true);break;
       case "ask": await ask(a);break;
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
       case "help": say(...helpText.split("\n"));break;
-      case "status": {const goals=store.list();say("Worker: "+(workerActive(store)?"running":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective+(g.delivery?.pr?"  "+g.delivery.pr:"")):["No objectives."]));break;}
-      case "deliver-draft": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /deliver-draft <objective ID>.");requestDraftDelivery(store,matches[0]);say("Draft recovery queued. Existing changes and local checks only; no model calls.");startWorker();break;}
-      case "inspect": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.slice(0,1);if(matches.length!==1)throw new Error("Select an unambiguous objective ID using /status.");const g=matches[0];say(short(g.id)+" "+g.status,"Workspace: "+g.workspace,"Attempts: "+g.attempts+"/"+g.config.maxAttempts,...(g.feedback||"No feedback recorded.").split("\n"));break;}
+      case "status": {const goals=store.list();say("Runtime: "+runtimeId().slice(0,12)+"; worker: "+(workerActive(store)?store.workerRuntime()===runtimeId()?"matching":"outdated":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective+(g.delivery?.pr?"  "+g.delivery.pr:"")):["No objectives."]));break;}
+      case "deliver-draft": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /deliver-draft <objective ID>.");await ensureWorker();requestDraftDelivery(store,matches[0]);say("Draft recovery queued. Existing changes and local checks only; no model calls.");startWorker();break;}
+      case "inspect": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.slice(0,1);if(matches.length!==1)throw new Error("Select an unambiguous objective ID using /status.");const g=matches[0];say(short(g.id)+" "+g.status,"Workspace: "+g.workspace,"Attempts: "+g.attempts+"/"+g.config.maxAttempts,...(g.mission?["Phase: "+g.mission.phase,...g.mission.tasks.map(t=>t.id+" "+t.status+" "+t.objective+(t.revision?" @"+t.revision.slice(0,12):""))]:[]),...(g.feedback||"No feedback recorded.").split("\n"));break;}
       case "restart": {
         if(store.list().some(g=>["queued","running","delivering","waiting-provider","waiting-ci"].includes(g.status)))throw new Error("Worker has outstanding active work; restart only when idle.");
         const row=store.db.prepare("SELECT pid FROM worker WHERE id=1").get();
@@ -219,7 +241,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       default:say("Unknown command. /help lists commands.");
     }
   }
-  say("Forge Loop","Workspace: "+workspace,"Type a question or objective. /help lists commands.");
+  say("Forge Loop "+runtimeId().slice(0,12),"Workspace: "+workspace,"Type a question or objective. /help lists commands.");
   if(!existsSync(policy))say("First prompt will discover DeepSeek models automatically.");
   const timer=setInterval(poll,1000);
   const stop=()=>{closed=true;rl.close();};
