@@ -1,5 +1,5 @@
 import { describe,it,expect } from "vitest";
-import { providerCredential,sandboxArgs } from "../loop/isolation.js";
+import { providerCredential,sandboxArgs,selectProcMode } from "../loop/isolation.js";
 describe("isolation policy",()=>{
   it("copies only a selected API credential, never OAuth or deployment tokens",()=>{
     const stored={deepseek:{type:"api",key:"test"},openai:{type:"oauth",refresh:"test"},github:{type:"api",key:"not-copied"}};
@@ -13,5 +13,23 @@ describe("isolation policy",()=>{
     expect(args).toContain("--die-with-parent");
     expect(args.slice(args.indexOf("--bind"),args.indexOf("--bind")+9)).toEqual(["--bind","/checkout","/workspace","--ro-bind","/checkout/.git","/workspace/.git","--bind","/scratch","/home/forge"]);
     expect(args).not.toContain("/run/docker.sock");expect(args).not.toContain("/data");
+  });
+});
+
+describe("nested namespace support",()=>{
+  const ok={code:0,output:"",timedOut:false};
+  const denied={code:1,output:"bwrap: Can't mount proc on /proc: Operation not permitted",timedOut:false};
+  it("prefers a fresh private procfs",async()=>{
+    const modes:string[]=[];expect(await selectProcMode(async mode=>{modes.push(mode);return ok;})).toBe("private");expect(modes).toEqual(["private"]);
+  });
+  it("uses empty private proc only after the precise mount failure and a successful probe",async()=>{
+    const modes:string[]=[];expect(await selectProcMode(async mode=>{modes.push(mode);return mode==="private"?denied:ok;})).toBe("empty");expect(modes).toEqual(["private","empty"]);
+    const args=sandboxArgs("/checkout","/scratch",false,false,undefined,undefined,"empty");
+    expect(args).not.toContain("--proc");expect(args.slice(args.indexOf("/proc")-1,args.indexOf("/proc")+1)).toEqual(["--tmpfs","/proc"]);expect(args).toContain("--unshare-all");
+  });
+  it("fails closed for unrelated errors or a failed second probe",async()=>{
+    await expect(selectProcMode(async()=>({code:1,output:"namespace unavailable",timedOut:false}))).rejects.toThrow("Strict namespace probe failed");
+    await expect(selectProcMode(async()=>denied)).rejects.toThrow("Strict empty-proc namespace probe failed");
+    await expect(selectProcMode(async()=>({...denied,timedOut:true}))).rejects.toThrow("Strict namespace probe failed");
   });
 });
