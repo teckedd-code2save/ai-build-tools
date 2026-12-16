@@ -13,7 +13,7 @@ import { isolatedRun, type IsolationMode } from "./isolation.js";
 
 export type Model = { id: string; reserveUsd: number; roles: ("build" | "review")[] };
 export type Config = { models: Model[]; monthlyUsd: number; objectiveUsd: number; maxAttempts: number; timeoutMs: number; checks: string[][]; singleProviderPilot?: boolean; isolation?: IsolationMode; browserChecks?: string[][]; setup?: string[][] };
-export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; delivery?: RepositoryTarget; review?: { builder: string; checks: string[]; files?: string[] }; draftDelivery?: boolean; mission?: Mission };
+export type Goal = { id: string; objective: string; workspace: string; config: Config; status: string; attempts: number; feedback: string; nextAt: number; created: number; mode?: "answer"; answer?: string; delivery?: RepositoryTarget; review?: { builder: string; checks: string[]; files?: string[] }; draftDelivery?: boolean; pauseReason?: string; mission?: Mission };
 export type ParsedEvents = { text: string; error: string; cost: number; accounted: boolean; toolCalls: number; toolErrors: number };
 export type RunResult = { code: number; output: string; timedOut: boolean; events?: ParsedEvents };
 export const provider = (id: string) => id.split("/")[0];
@@ -163,7 +163,7 @@ async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude
 }
 function pause(s:Store,g:Goal,result:Outcome){
   g.status=result.kind==="wait"?"waiting-provider":result.kind==="budget"?"waiting-budget":"blocked";
-  g.feedback=result.text;g.nextAt=result.kind==="wait"?Date.now()+15*60_000:0;s.put(g);s.event(g,g.status,result.text);
+  g.pauseReason=result.text;if(result.kind==="failed")g.feedback=result.text;g.nextAt=result.kind==="wait"?Date.now()+15*60_000:0;s.put(g);s.event(g,g.status,result.text);
 }
 // The model evaluates code only; delivery is a later supervisor-owned stage.
 export function parseReview(text:string):{pass:boolean;feedback:string}|null{

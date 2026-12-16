@@ -88,7 +88,7 @@ export async function advanceMission(s:Store,g:Goal,runner:Runner,call:ModelCall
     m.inflight="model";g.status="running";s.put(g);
     const r=await call(role,JSON.stringify(prompt),exclude,readonly,escalate);
     delete m.inflight;
-    if(r.kind!=="ok"){g.status=r.kind==="wait"?"waiting-provider":r.kind==="budget"?"waiting-budget":"blocked";g.feedback=r.text;g.nextAt=r.kind==="wait"?Date.now()+900000:0;mark(g.status,r.text);}
+    if(r.kind!=="ok"){g.status=r.kind==="wait"?"waiting-provider":r.kind==="budget"?"waiting-budget":"blocked";g.pauseReason=r.text;if(r.kind==="failed")g.feedback=r.text;g.nextAt=r.kind==="wait"?Date.now()+900000:0;mark(g.status,r.text);}
     return r;
   };
   if(g.nextAt>Date.now()||!["queued","running","waiting-provider","delivering"].includes(g.status))return g;

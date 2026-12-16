@@ -50,7 +50,11 @@ describe("CLI entry point", () => {
     const r=run(f,["loop","doctor","--workspace",f.cwd]);
     expect(r.code).toBe(0);
     expect(r.output).toContain("fixture-version");
+    expect(r.output).toContain("Strict isolation not checked");
     expect(r.output).toContain("require separate live checks");
+    const strict=run(f,["loop","doctor","--workspace",f.cwd,"--strict"]);
+    expect(strict.code).not.toBe(0);
+    expect(strict.output).not.toContain("Strict worker isolation probe passed");
   });
   it("installs full skills and heals a partial older installation without deleting local additions", async () => {
     const f = await fixture();

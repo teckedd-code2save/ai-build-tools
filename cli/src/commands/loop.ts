@@ -18,13 +18,14 @@ export function registerLoopCommand(program:Command){
     console.log("Installed "+installed.length+" Forge skills in "+target);
     console.log("Configure OpenCode permissions and provider authentication separately; no live connection verified.");
   });
-  loop.command("doctor").requiredOption("--workspace <path>").action(async(o:{workspace:string})=>{
+  loop.command("doctor").requiredOption("--workspace <path>").option("--strict","Require live namespace isolation probe").action(async(o:{workspace:string;strict?:boolean})=>{
     const workspace=realpathSync(o.workspace);
     const version=await run("opencode",["--version"],workspace,15000);
     if(version.code!==0||version.timedOut)throw new Error("OpenCode version check failed.");
     console.log("OpenCode CLI detected: "+version.output.trim().slice(0,120));
-    await isolationProbe(run,workspace);
-    console.log("Strict worker isolation probe passed. Provider authentication and MCP access require separate live checks.");
+    if(o.strict){await isolationProbe(run,workspace);console.log("Strict worker isolation probe passed.");}
+    else console.log("Strict isolation not checked; use --strict.");
+    console.log("Provider authentication and MCP access require separate live checks.");
   });
   loop.command("run <objective>").requiredOption("--workspace <path>","Authorized isolated checkout").requiredOption("--config <path>","Trusted JSON policy outside checkout").action((objective:string,o:{workspace:string;config:string})=>{
     const s=new Store();console.log(JSON.stringify(submit(s,objective,o.workspace,o.config),null,2));
