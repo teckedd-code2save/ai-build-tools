@@ -55,7 +55,7 @@ describe("durable mission execution",()=>{
         expect(g.status,g.feedback).not.toBe("blocked");
       }
       expect(g.status).toBe("waiting-ci");expect(builds).toBe(3);expect(receipts).toBe(1);expect(commitFailures).toBe(4);expect(reviews).toBe(5);expect(checks).toBe(4);expect(agentsSeen).toContain("Patch");expect(agentsSeen.filter(a=>a==="Atlas")).toHaveLength(1);expect(s.history(g.id).some(e=>e.kind==="agent-route"&&String(e.detail).includes("Sentinel -> Relay"))).toBe(true);expect(pushes).toBe(1);expect(creates).toBe(1);
-      expect(g.mission?.tasks.map(t=>t.status)).toEqual(["verified","verified"]);
+      expect(g.mission?.tasks.map(t=>t.status)).toEqual(["verified","verified"]);expect(g.mission?.tasks.every(t=>t.expectation?.state==="verified"&&t.expectation.revision===t.revision&&t.expectation.checks?.length)).toBe(true);expect(s.history(g.id).some(e=>e.kind==="agent-clarification")).toBe(true);
       expect(g.delivery?.sha).toBe(await git(["rev-parse","HEAD"]));
       expect(s.history(g.id).some(e=>e.kind==="review-format-retry")).toBe(true);
     }finally{s.db.close();rmSync(root,{recursive:true,force:true});}
