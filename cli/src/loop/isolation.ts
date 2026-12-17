@@ -37,9 +37,6 @@ export function sandboxArgs(workspace:string,scratch:string,network:boolean,mode
   }
   args.push("--bind",workspace,"/workspace","--ro-bind",join(workspace,".git"),"/workspace/.git","--bind",scratch,"/home/forge");
   if(opencode&&!insideSystem(opencode))args.push("--ro-bind",opencode,"/forge-bin/opencode");
-  // Bun standalone executables reopen their embedded program via /proc/self/exe.
-  // Supply only a synthetic link to the already-mounted executable; never host procfs.
-  if(proc==="empty"&&model&&opencode)args.push("--dir","/proc/self","--symlink",insideSystem(opencode)?opencode:"/forge-bin/opencode","/proc/self/exe","--remount-ro","/proc");
   if(nodeRoot)args.push("--ro-bind",nodeRoot,"/forge-node");
   args.push("--setenv","PATH","/forge-bin:"+ (nodeRoot?"/forge-node/bin:":"")+"/usr/local/bin:/usr/bin:/bin",
     "--setenv","HOME","/home/forge","--setenv","XDG_DATA_HOME","/home/forge/.local/share","--setenv","XDG_CONFIG_HOME","/home/forge/.config","--setenv","XDG_CACHE_HOME","/home/forge/.cache","--setenv","GIT_CONFIG_NOSYSTEM","1","--setenv","GIT_CONFIG_GLOBAL","/dev/null","--setenv","LANG","C.UTF-8","--setenv","CI","1","--setenv","TMPDIR","/tmp");
@@ -72,6 +69,37 @@ function workspacePath(workspace:string){
   if(root==="/"||root===homedir())throw new Error("Unsafe workspace root.");
   return root;
 }
+const dockerImage="node:22.23.3-bookworm";
+const dockerSocket=["--host","unix:///var/run/docker.sock"];
+export function dockerSandboxArgs(workspace:string,scratch:string,command:string,args:string[],opts:{network:boolean;readonly:boolean;opencode?:string;fixture?:boolean;uid:number;gid:number;name:string}):string[]{
+  const mount=(source:string,target:string,readonly=false)=>{
+    if(source.includes(",")||source.includes("\n"))throw new Error("Unsupported Docker mount path.");
+    return "type=bind,source="+source+",target="+target+(readonly?",readonly":"");
+  };
+  const out=[...dockerSocket,"run","--rm","--init","--name",opts.name,"--label","forge.isolated=true","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges:true","--pids-limit","512","--user",opts.uid+":"+opts.gid,"--network",opts.fixture?"host":opts.network?"bridge":"none","--tmpfs","/tmp:rw,nosuid,nodev,mode=1777","--workdir","/workspace","--mount",mount(workspace,"/workspace",opts.readonly),"--mount",mount(join(workspace,".git"),"/workspace/.git",true),"--mount",mount(scratch,"/home/forge")];
+  if(opts.opencode)out.push("--mount",mount(opts.opencode,"/forge-bin/opencode",true));
+  for(const pair of ["HOME=/home/forge","XDG_DATA_HOME=/home/forge/.local/share","XDG_CONFIG_HOME=/home/forge/.config","XDG_CACHE_HOME=/home/forge/.cache","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","CI=1","LANG=C.UTF-8","TMPDIR=/tmp","OPENCODE_DISABLE_PROJECT_CONFIG=1","OPENCODE_DISABLE_AUTOUPDATE=1","PATH=/forge-bin:/usr/local/bin:/usr/bin:/bin"])out.push("--env",pair);
+  return out.concat("--entrypoint",opts.opencode?"/forge-bin/opencode":command,dockerImage,...args);
+}
+async function dockerRun(runner:typeof run,root:string,scratch:string,command:string,args:string[],timeout:number,opts:{network:boolean;readonly:boolean;opencode?:string;fixture?:boolean}):Promise<RunResult>{
+  // A restricted host cannot supply Bun with procfs via bubblewrap. Docker provides
+  // its own PID/mount namespaces. Never bind host /proc or fall back to host execution.
+  if(!existsSync("/var/run/docker.sock"))throw new Error("Nested OpenCode isolation requires a reachable local Docker daemon; no host execution fallback.");
+  const docker=executable("docker"),uid=process.getuid?.(),gid=process.getgid?.();
+  if(uid===undefined||gid===undefined||uid===0)throw new Error("Docker worker requires a non-root supervisor UID.");
+  const name="forge-"+scratch.split("/").pop()!;
+  const image=await runner(docker,[...dockerSocket,"image","inspect",dockerImage],root,15000);
+  if(image.code!==0){
+    const pull=await runner(docker,[...dockerSocket,"pull",dockerImage],root,180000);
+    if(pull.code!==0||pull.timedOut)throw new Error("Local Docker image unavailable: "+runtimeDiagnostic(pull));
+  }
+  const argv=dockerSandboxArgs(root,scratch,command,args,{...opts,uid,gid,name});
+  try{return await runner(docker,argv,root,timeout);}
+  finally{
+    // docker run --rm handles normal exit; explicitly remove on interrupted CLI.
+    await runner(docker,[...dockerSocket,"rm","-f",name],root,15000).catch(()=>undefined);
+  }
+}
 export async function isolatedRun(runner:typeof run,command:string,args:string[],workspace:string,timeout:number,options:{network?:boolean;provider?:string;readonly?:boolean;diagnostic?:boolean;fixtureUrl?:string}={}):Promise<RunResult>{
   const bwrap=bwrapPath(),root=workspacePath(workspace),scratch=mkdtempSync(join(tmpdir(),"forge-isolated-"));
   try{
@@ -96,6 +124,7 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
     const mapped=args.map((a,i)=>i>0&&args[i-1]==="--dir"&&a===workspace?"/workspace":a);
     const nodeRoot=nodeRuntime();
     const mode=await selectProcMode(proc=>runner(bwrap,[...sandboxArgs(root,scratch,options.network===true,false,undefined,nodeRoot,proc),"/bin/sh","-c",'test ! -e /run/docker.sock && test "$HOME" = /home/forge && test -z "$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN" && ! touch /workspace/.git/forge-probe'],root,15000));
+    if(mode==="empty")return await dockerRun(runner,root,scratch,command,mapped,timeout,{network:options.network===true,readonly:options.readonly===true,opencode,fixture:!!options.fixtureUrl});
     const mount=sandboxArgs(root,scratch,options.network===true,model,opencode,nodeRoot,mode);
     // Read-only review/planning cannot write the checkout, even if project permissions are overridden.
     if(options.readonly){const i=mount.indexOf("--bind");mount[i]="--ro-bind";}
@@ -104,7 +133,7 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
   }finally{rmSync(scratch,{recursive:true,force:true});}
 }
 export async function isolationProbe(runner:typeof run,workspace:string){
-  const r=await isolatedRun(runner,"/bin/sh",["-c","test \"$HOME\" = /home/forge && test ! -e /run/docker.sock && test -d /workspace/.git && node --version && git --version && test -z \"$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN\" && ! touch /workspace/.git/forge-probe"],resolve(workspace),15000);
+  const r=await isolatedRun(runner,"/bin/sh",["-c","test \"$HOME\" = /home/forge && test ! -e /run/docker.sock && test -d /workspace/.git && test -r /proc/self/maps && node --version && git --version && test -z \"$GH_TOKEN$GITHUB_TOKEN$VERCEL_TOKEN$FORGE_GC_TOKEN\" && ! touch /workspace/.git/forge-probe"],resolve(workspace),15000);
   if(r.code!==0||r.timedOut)throw new Error("Strict isolation probe failed: "+r.output.slice(-1000));
 }
 
@@ -122,7 +151,7 @@ export function runtimeDiagnostic(r:RunResult):string{
     [/no space left|ENOSPC/i,"Storage capacity exhausted"],
     [/exec format error|cannot execute binary|GLIBC_/i,"Executable or system-library incompatibility"],
     [/no such file or directory|ENOENT/i,"Required runtime file or executable not found"],
-    [/segmentation fault|SIGSEGV|panic:|fatal error/i,"Runtime crashed"],
+    [/segmentation fault|SIGSEGV|SIGABRT|panic(?:\(|:)|fatal error/i,"Runtime crashed"],
     [/unknown option|unknown argument|unrecognized option/i,"OpenCode CLI argument incompatible"],
     [/permission denied|EACCES/i,"Runtime filesystem permission denied"]
   ];

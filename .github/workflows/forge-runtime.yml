@@ -39,6 +39,9 @@ jobs:
           test -n "$binary"
           ln -s "$binary" "$RUNNER_TEMP/forge-opencode/bin/opencode"
           echo "$RUNNER_TEMP/forge-opencode/bin" >> "$GITHUB_PATH"
+      - name: Prepare nested Docker runtime image
+        if: matrix.proc == 'empty'
+        run: docker pull node:22.23.3-bookworm
       - name: Build Forge
         working-directory: cli
         run: npm ci --no-audit --no-fund && npm run build

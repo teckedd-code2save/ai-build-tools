@@ -1,5 +1,5 @@
 import { describe,it,expect } from "vitest";
-import { providerCredential,sandboxArgs,selectProcMode,runtimeDiagnostic } from "../loop/isolation.js";
+import { providerCredential,sandboxArgs,selectProcMode,runtimeDiagnostic,dockerSandboxArgs } from "../loop/isolation.js";
 describe("isolation policy",()=>{
   it("copies only a selected API credential, never OAuth or deployment tokens",()=>{
     const stored={deepseek:{type:"api",key:"test"},openai:{type:"oauth",refresh:"test"},github:{type:"api",key:"not-copied"}};
@@ -44,7 +44,7 @@ describe("safe runtime diagnostics",()=>{
   });
 });
 
-it("supplies a synthetic executable link without exposing host procfs",()=>{
-  const args=sandboxArgs("/checkout","/scratch",true,true,"/opt/opencode",undefined,"empty");
-  expect(args).not.toContain("--proc");expect(args.slice(args.indexOf("/proc/self"),args.indexOf("/proc/self")+6)).toEqual(["/proc/self","--symlink","/forge-bin/opencode","/proc/self/exe","--remount-ro","/proc"]);expect(args).toContain("--unshare-all");
+it("nested Docker worker has private procfs, no host sockets, restricted mounts and no inherited credentials",()=>{
+  const args=dockerSandboxArgs("/checkout","/scratch","opencode",["--version"],{network:true,readonly:true,opencode:"/opt/opencode",uid:1000,gid:1000,name:"forge-test"});
+  expect(args).toContain("--read-only");expect(args).toContain("no-new-privileges:true");expect(args).toContain("type=bind,source=/checkout,target=/workspace,readonly");expect(args).toContain("type=bind,source=/checkout/.git,target=/workspace/.git,readonly");expect(args).not.toContain("--privileged");expect(args).not.toContain("--pid");expect(args).not.toContain("host");expect(args).not.toContain("/proc");expect(args.filter(x=>x.startsWith("type=bind")).every(x=>!x.includes("docker.sock"))).toBe(true);
 });
