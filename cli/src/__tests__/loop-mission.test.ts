@@ -26,14 +26,15 @@ describe("durable mission execution",()=>{
       await git(["config","user.email","forge-test@example.invalid"]);await git(["config","user.name","Forge Test"]);
       writeFileSync(join(workspace,"base.txt"),"base");await git(["add","."]);await git(["commit","-m","base"]);
       await git(["remote","add","origin","https://github.com/owner/repo.git"]);await git(["update-ref","refs/remotes/origin/main",await git(["rev-parse","HEAD"])]);
-      await git(["switch","-c","forge-loop/abc"]);
+      await git(["switch","-c","forge-loop/abc"]);await git(["config","user.name",""]);await git(["config","user.email",""]);await git(["config","commit.gpgsign","true"]);
       const builder={id:"deepseek/flash",reserveUsd:0.01,roles:["build"] as ("build"|"review")[]};
       const reviewer={id:"google/pro",reserveUsd:0.01,roles:["review"] as ("build"|"review")[]};
       let g:Goal={id:"mission",objective:"Implement two tasks",workspace,config:{isolation:"pilot",models:[builder,reviewer],monthlyUsd:5,objectiveUsd:1,maxAttempts:2,timeoutMs:10000,checks:[["trusted-check"]]},status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),delivery:{repo:"owner/repo",base:"main",branch:"forge-loop/abc"},mission:newMission()};
-      s.put(g);let builds=0,reviews=0,checks=0,pushes=0,creates=0,remoteSha="",pr=false;
+      s.put(g);let builds=0,reviews=0,checks=0,pushes=0,creates=0,remoteSha="",pr=false,commitFailures=0;
       const runner:typeof run=async(cmd,args,cwd,timeout)=>{
         const ok=(output="")=>({code:0,output,timedOut:false});
         if(cmd==="trusted-check"){checks++;return ok();}
+        if(cmd==="git"&&args[0]==="-c"&&args.includes("commit")&&commitFailures++===0)return {code:128,output:"Author identity unknown",timedOut:false};
         if(cmd==="git"&&args[0]==="push"){pushes++;remoteSha=args[2].split(":")[0];return ok();}
         if(cmd==="gh"){
           if(args[1]==="view")return pr?ok(JSON.stringify({url:"https://github.com/owner/repo/pull/42",state:"OPEN",headRefOid:remoteSha,baseRefName:"main",isDraft:false})):{code:1,output:"not found",timedOut:false};
@@ -49,9 +50,10 @@ describe("durable mission execution",()=>{
       };
       for(let i=0;i<30&&g.status!=="waiting-ci";i++){
         g=s.get(g.id);await advanceMission(s,g,runner,model);
+        if(g.status==="blocked"&&g.mission?.phase==="seal"&&commitFailures===1){expect(g.feedback).toContain("missing Git commit identity");expect(builds).toBe(1);expect(g.mission.checkpointTree).toMatch(/^[0-9a-f]{40}$/);g=s.get(g.id);g.status="queued";g.nextAt=0;s.put(g);continue;}
         expect(g.status,g.feedback).not.toBe("blocked");
       }
-      expect(g.status).toBe("waiting-ci");expect(builds).toBe(2);expect(reviews).toBe(4);expect(checks).toBe(3);expect(pushes).toBe(1);expect(creates).toBe(1);
+      expect(g.status).toBe("waiting-ci");expect(builds).toBe(2);expect(commitFailures).toBe(3);expect(reviews).toBe(4);expect(checks).toBe(3);expect(pushes).toBe(1);expect(creates).toBe(1);
       expect(g.mission?.tasks.map(t=>t.status)).toEqual(["verified","verified"]);
       expect(g.delivery?.sha).toBe(await git(["rev-parse","HEAD"]));
       expect(s.history(g.id).some(e=>e.kind==="review-format-retry")).toBe(true);
