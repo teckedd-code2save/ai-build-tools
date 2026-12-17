@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { ALL_SKILLS } from "../constants.js";
 import { installSkills } from "../setup/skill-writer.js";
-import { isolationProbe, modelRuntimeProbe } from "../loop/isolation.js";
+import { isolationProbe, modelRuntimeProbe, runtimeSmoke } from "../loop/isolation.js";
 import { launchTui } from "../loop/tui.js";
 import { Store, submit, advance, run, runtimeId } from "../loop/core.js";
 
@@ -27,6 +27,7 @@ export function registerLoopCommand(program:Command){
     else console.log("Strict isolation not checked; use --strict.");
     console.log("Provider authentication and MCP access require separate live checks.");
   });
+  loop.command("runtime-smoke",{hidden:true}).requiredOption("--workspace <path>").requiredOption("--fixture-url <url>").action(async(o:{workspace:string;fixtureUrl:string})=>{console.log(await runtimeSmoke(run,realpathSync(o.workspace),o.fixtureUrl));});
   loop.command("run <objective>").requiredOption("--workspace <path>","Authorized isolated checkout").requiredOption("--config <path>","Trusted JSON policy outside checkout").action((objective:string,o:{workspace:string;config:string})=>{
     const s=new Store();console.log(JSON.stringify(submit(s,objective,o.workspace,o.config),null,2));
   });
