@@ -7,6 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { changedFiles, deliverRepository, observeCI, type RepositoryTarget } from "./delivery.js";
 
+import { modelOrder } from "./agents.js";
 import { advanceMission, type Mission } from "./mission.js";
 
 import { isolatedRun, runtimeDiagnostic, type IsolationMode } from "./isolation.js";
@@ -135,8 +136,8 @@ export function submitAnswer(store:Store,objective:string,workspace:string,confi
   return submit(store,objective,workspace,configPath,{mode:"answer"});
 }
 export type Outcome={kind:"ok"|"wait"|"budget"|"failed";text:string;model?:Model};
-async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude?:string|string[], runner: typeof run = run, readonly=false, escalate=false):Promise<Outcome>{
-  const pool=candidates(g.config.models,role,s.cooldowns(),Date.now(),exclude);if(escalate)pool.reverse();
+async function invoke(s:Store,g:Goal,role:"build"|"review",prompt:string,exclude?:string|string[], runner: typeof run = run, readonly=false, escalate=false,previousModel?:string):Promise<Outcome>{
+  const pool=modelOrder(candidates(g.config.models,role,s.cooldowns(),Date.now(),exclude),escalate,previousModel);
   let budgetDenied=false,providerFailed=false;
   for(const m of pool){
     if((s.cooldowns()[provider(m.id)]??0)>Date.now())continue;
@@ -188,7 +189,7 @@ export async function advance(s:Store,g:Goal,runner: typeof run = run):Promise<G
     }catch(e){g.status="blocked";g.feedback=String(e);s.put(g);s.event(g,"delivery-blocked",g.feedback);}
     return g;
   }
-  if(g.mission&&!g.draftDelivery&&g.delivery)return advanceMission(s,g,runner,(role,prompt,exclude,readonly,escalate)=>invoke(s,g,role,prompt,exclude,runner,readonly,escalate));
+  if(g.mission&&!g.draftDelivery&&g.delivery)return advanceMission(s,g,runner,(role,prompt,exclude,readonly,escalate,previousModel)=>invoke(s,g,role,prompt,exclude,runner,readonly,escalate,previousModel));
   if(g.status==="running"){g.status="blocked";s.event(g,"interrupted","Reconcile workspace before retrying.");s.put(g);return g;}
   if(!["queued","waiting-provider"].includes(g.status)||g.nextAt>Date.now())return g;
   if(g.draftDelivery&&g.status==="queued"&&g.delivery){
