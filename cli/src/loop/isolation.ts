@@ -37,6 +37,9 @@ export function sandboxArgs(workspace:string,scratch:string,network:boolean,mode
   }
   args.push("--bind",workspace,"/workspace","--ro-bind",join(workspace,".git"),"/workspace/.git","--bind",scratch,"/home/forge");
   if(opencode&&!insideSystem(opencode))args.push("--ro-bind",opencode,"/forge-bin/opencode");
+  // Bun standalone executables reopen their embedded program via /proc/self/exe.
+  // Supply only a synthetic link to the already-mounted executable; never host procfs.
+  if(proc==="empty"&&model&&opencode)args.push("--dir","/proc/self","--symlink",insideSystem(opencode)?opencode:"/forge-bin/opencode","/proc/self/exe","--remount-ro","/proc");
   if(nodeRoot)args.push("--ro-bind",nodeRoot,"/forge-node");
   args.push("--setenv","PATH","/forge-bin:"+ (nodeRoot?"/forge-node/bin:":"")+"/usr/local/bin:/usr/bin:/bin",
     "--setenv","HOME","/home/forge","--setenv","XDG_DATA_HOME","/home/forge/.local/share","--setenv","XDG_CONFIG_HOME","/home/forge/.config","--setenv","XDG_CACHE_HOME","/home/forge/.cache","--setenv","GIT_CONFIG_NOSYSTEM","1","--setenv","GIT_CONFIG_GLOBAL","/dev/null","--setenv","LANG","C.UTF-8","--setenv","CI","1","--setenv","TMPDIR","/tmp");
@@ -81,9 +84,9 @@ export async function isolatedRun(runner:typeof run,command:string,args:string[]
         if(!magic.equals(Buffer.from([0x7f,0x45,0x4c,0x46])))throw new Error("Install the standalone Linux OpenCode binary for strict mode.");
       }
       const authPath=join(process.env.XDG_DATA_HOME??join(homedir(),".local","share"),"opencode","auth.json");
-      let stored:unknown;if(existsSync(authPath))stored=JSON.parse(readFileSync(authPath,"utf8"));
+      let stored:unknown;if(!options.diagnostic&&existsSync(authPath))stored=JSON.parse(readFileSync(authPath,"utf8"));
       const id=options.provider??"";
-      const credential=options.fixtureUrl?{type:"api",key:"forge-ci-not-a-real-key"}:providerCredential(id,process.env,stored);
+      const credential=options.fixtureUrl?{type:"api",key:"forge-ci-not-a-real-key"}:options.diagnostic?undefined:providerCredential(id,process.env,stored);
       if(!credential&&!options.diagnostic)throw new Error("Strict mode needs a scoped API key for provider "+id+". OAuth or account credentials are not copied.");
       const authDir=join(scratch,".local/share/opencode");mkdirSync(authDir,{recursive:true,mode:0o700});
       writeFileSync(join(authDir,"auth.json"),JSON.stringify(credential?{[id]:credential}:{}),{mode:0o600});
@@ -129,9 +132,9 @@ export function runtimeDiagnostic(r:RunResult):string{
 export async function modelRuntimeProbe(runner:typeof run,workspace:string){
   const base=resolve(workspace);
   const version=await isolatedRun(runner,"opencode",["--version"],base,15000,{network:true,readonly:true,diagnostic:true});
-  if(version.code!==0||version.timedOut||!version.output.trim())throw new Error("Isolated OpenCode version failed: "+runtimeDiagnostic(version));
+  if(version.code!==0||version.timedOut||!version.output.trim())throw new Error("Isolated OpenCode version failed: "+runtimeDiagnostic(version)+(process.env.FORGE_CI_RUNTIME_DIAGNOSTICS==="1"?"\nCredential-free CI startup output: "+version.output.slice(-2000):""));
   const help=await isolatedRun(runner,"opencode",["run","--help"],base,15000,{network:true,readonly:true,diagnostic:true});
-  if(help.code!==0||help.timedOut||!help.output.includes("--format"))throw new Error("Isolated OpenCode run initialization failed: "+runtimeDiagnostic(help));
+  if(help.code!==0||help.timedOut||!help.output.includes("--format"))throw new Error("Isolated OpenCode run initialization failed: "+runtimeDiagnostic(help)+(process.env.FORGE_CI_RUNTIME_DIAGNOSTICS==="1"?"\nCredential-free CI startup output: "+help.output.slice(-2000):""));
   return "Isolated OpenCode executable and run command available; no model called.";
 }
 

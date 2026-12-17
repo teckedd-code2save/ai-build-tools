@@ -43,3 +43,8 @@ describe("safe runtime diagnostics",()=>{
     expect(runtimeDiagnostic({code:1,timedOut:false,output:"opaque failure"})).toContain("No recognized infrastructure diagnostic");
   });
 });
+
+it("supplies a synthetic executable link without exposing host procfs",()=>{
+  const args=sandboxArgs("/checkout","/scratch",true,true,"/opt/opencode",undefined,"empty");
+  expect(args).not.toContain("--proc");expect(args.slice(args.indexOf("/proc/self"),args.indexOf("/proc/self")+6)).toEqual(["/proc/self","--symlink","/forge-bin/opencode","/proc/self/exe","--remount-ro","/proc"]);expect(args).toContain("--unshare-all");
+});

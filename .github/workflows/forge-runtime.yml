@@ -44,6 +44,7 @@ jobs:
         run: npm ci --no-audit --no-fund && npm run build
       - name: Check standalone runtime inside exact Forge sandbox
         env:
+          FORGE_CI_RUNTIME_DIAGNOSTICS: "1"
           FORGE_FORCE_EMPTY_PROC: ${{ matrix.proc == 'empty' && '1' || '0' }}
         run: |
           opencode --version
