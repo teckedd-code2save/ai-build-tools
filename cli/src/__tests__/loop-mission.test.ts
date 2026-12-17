@@ -47,7 +47,7 @@ describe("durable mission execution",()=>{
         if(p.agent==="Atlas")return {kind:"ok",model:builder,text:reply({tasks:[{id:"api",objective:"API",acceptance:["API test"],dependsOn:[]},{id:"client",objective:"Client",acceptance:["Client test"],dependsOn:["api"]}]})};
         if(role==="build"&&readonly){receipts++;return {kind:"ok",model:builder,text:reply({summary:"Recovered implementation receipt"})};}
         if(role==="build"){builds++;writeFileSync(join(workspace,p.task.id+".txt"),p.task.objective+" "+builds);return {kind:"ok",model:builder,text:builds===1?"malformed receipt":reply({summary:"Implemented "+p.task.id})};}
-        reviews++;return {kind:"ok",model:reviewer,text:reviews===1?"malformed verdict":reviews===2?reply({pass:false,feedback:"Correct missing edge case"}):reply({pass:true,feedback:"verified"})};
+        reviews++;const pass=reviews!==2;const findings=p.handoff.criteria.map((c:{id:string})=>({id:c.id,status:pass?"met":"unmet",evidence:pass?"Read implementation and passing check":"Missing edge case",paths:[c.id.split(":")[0]+".txt"],correction:pass?"":"Correct missing edge case and prove with regression test"}));return {kind:"ok",model:reviewer,text:reviews===1?"malformed verdict":reply({pass,feedback:pass?"verified":"Correct missing edge case",findings})};
       };
       for(let i=0;i<30&&g.status!=="waiting-ci";i++){
         g=s.get(g.id);await advanceMission(s,g,runner,model);
@@ -56,7 +56,7 @@ describe("durable mission execution",()=>{
       }
       expect(g.status).toBe("waiting-ci");expect(builds).toBe(3);expect(receipts).toBe(1);expect(commitFailures).toBe(4);expect(reviews).toBe(5);expect(checks).toBe(4);expect(agentsSeen).toContain("Patch");expect(agentsSeen.filter(a=>a==="Atlas")).toHaveLength(1);expect(s.history(g.id).some(e=>e.kind==="agent-route"&&String(e.detail).includes("Sentinel -> Relay"))).toBe(true);expect(pushes).toBe(1);expect(creates).toBe(1);
       expect(g.mission?.tasks.map(t=>t.status)).toEqual(["verified","verified"]);expect(g.mission?.tasks.every(t=>t.expectation?.state==="verified"&&t.expectation.revision===t.revision&&t.expectation.checks?.length)).toBe(true);expect(s.history(g.id).some(e=>e.kind==="agent-clarification")).toBe(true);
-      expect(g.delivery?.sha).toBe(await git(["rev-parse","HEAD"]));
+      expect(g.delivery?.sha).toBe(await git(["rev-parse","HEAD"]));expect(g.mission?.finalEvidenceRevision).toBe(g.delivery?.sha);expect(g.mission?.finalFindings?.every(f=>f.status==="met")).toBe(true);expect(g.mission?.tasks[0].decisions?.some(d=>d.findings?.some(f=>f.status==="unmet"))).toBe(true);expect(s.history(g.id).some(e=>e.kind==="expectation-progress"&&String(e.detail).includes("improved"))).toBe(true);
       expect(s.history(g.id).some(e=>e.kind==="review-format-retry")).toBe(true);
     }finally{s.db.close();rmSync(root,{recursive:true,force:true});}
   });
