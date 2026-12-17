@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
 import { Store, submit, submitAnswer, validateConfig, run, requestDraftDelivery, runtimeId, type Model } from "./core.js";
 import { isolationProbe, isolatedRun } from "./isolation.js";
+import { agents } from "./agents.js";
 import { newMission } from "./mission.js";
 import { connectGitHub } from "./github-auth.js";
 import { prepareRepository, validRepository } from "./delivery.js";
@@ -15,6 +16,7 @@ const clean=(v:unknown)=>String(v??"").replace(/[\x00-\x1f\x7f-\x9f]/g," ");
 const short=(id:string)=>id.slice(0,8);
 export const helpText=[
   "/status              Objectives and their state",
+  "/agents              Five named roles and responsibilities",
   "/history [id]        Recent activity for an objective",
   "/doctor              Verify strict worker isolation on a Git checkout",
   "/resume <id>         Resume a paused mission from its checkpoint",
@@ -225,6 +227,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       case "resume": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /resume <id>.");const g=matches[0];if(!g.mission||!["waiting-budget","waiting-provider","blocked"].includes(g.status)||g.mission.inflight==="model"||g.feedback.includes("Interrupted model call"))throw new Error("Only checkpointed paused missions can resume; interrupted model calls need reconciliation.");await ensureWorker();if(g.status==="waiting-budget"){const updated=loadPolicy();if(JSON.stringify({...updated,monthlyUsd:g.config.monthlyUsd,objectiveUsd:g.config.objectiveUsd})!==JSON.stringify(g.config))throw new Error("Only budget limits may change for a paused mission; other policy changes require a new objective.");g.config=updated;}g.status="queued";g.nextAt=0;store.put(g);store.event(g,"resume-requested","Resume current stage; preserve completed tasks and spend.");say("Resumed "+short(g.id)+" at "+g.mission.phase);break;}
       case "ask": await ask(a);break;
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
+      case "agents": say(...Object.entries(agents).map(([name,a])=>name+" ("+a.role+"): "+a.responsibility));break;
       case "help": say(...helpText.split("\n"));break;
       case "status": {const goals=store.list();say("Runtime: "+runtimeId().slice(0,12)+"; worker: "+(workerActive(store)?store.workerRuntime()===runtimeId()?"matching":"outdated":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective+(g.delivery?.pr?"  "+g.delivery.pr:"")):["No objectives."]));break;}
       case "deliver-draft": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /deliver-draft <objective ID>.");await ensureWorker();requestDraftDelivery(store,matches[0]);say("Draft recovery queued. Existing changes and local checks only; no model calls.");startWorker();break;}

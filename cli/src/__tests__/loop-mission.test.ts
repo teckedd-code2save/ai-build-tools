@@ -30,7 +30,7 @@ describe("durable mission execution",()=>{
       const builder={id:"deepseek/flash",reserveUsd:0.01,roles:["build"] as ("build"|"review")[]};
       const reviewer={id:"google/pro",reserveUsd:0.01,roles:["review"] as ("build"|"review")[]};
       let g:Goal={id:"mission",objective:"Implement two tasks",workspace,config:{isolation:"pilot",models:[builder,reviewer],monthlyUsd:5,objectiveUsd:1,maxAttempts:2,timeoutMs:10000,checks:[["trusted-check"]]},status:"queued",attempts:0,feedback:"",nextAt:0,created:Date.now(),delivery:{repo:"owner/repo",base:"main",branch:"forge-loop/abc"},mission:newMission()};
-      s.put(g);let builds=0,reviews=0,checks=0,pushes=0,creates=0,remoteSha="",pr=false,commitFailures=0;
+      s.put(g);let builds=0,reviews=0,checks=0,pushes=0,creates=0,remoteSha="",pr=false,commitFailures=0,receipts=0;const agentsSeen:string[]=[];
       const runner:typeof run=async(cmd,args,cwd,timeout)=>{
         const ok=(output="")=>({code:0,output,timedOut:false});
         if(cmd==="trusted-check"){checks++;return ok();}
@@ -43,17 +43,18 @@ describe("durable mission execution",()=>{
         return run(cmd,args,cwd,timeout);
       };
       const model=async(role:"build"|"review",prompt:string,_exclude?:string|string[],readonly?:boolean):Promise<Outcome>=>{
-        const p=JSON.parse(prompt);
-        if(role==="build"&&readonly)return {kind:"ok",model:builder,text:JSON.stringify({tasks:[{id:"api",objective:"API",acceptance:["API test"],dependsOn:[]},{id:"client",objective:"Client",acceptance:["Client test"],dependsOn:["api"]}]})};
-        if(role==="build"){builds++;writeFileSync(join(workspace,p.task.id+".txt"),p.task.objective);return {kind:"ok",model:builder,text:"done"};}
-        reviews++;return {kind:"ok",model:reviewer,text:reviews===1?"malformed verdict":JSON.stringify({pass:true,feedback:"verified"})};
+        const p=JSON.parse(prompt);agentsSeen.push(p.agent);const reply=(result:object)=>JSON.stringify({from:p.agent,to:"Supervisor",requestId:p.handoff.requestId,result});
+        if(p.agent==="Atlas")return {kind:"ok",model:builder,text:reply({tasks:[{id:"api",objective:"API",acceptance:["API test"],dependsOn:[]},{id:"client",objective:"Client",acceptance:["Client test"],dependsOn:["api"]}]})};
+        if(role==="build"&&readonly){receipts++;return {kind:"ok",model:builder,text:reply({summary:"Recovered implementation receipt"})};}
+        if(role==="build"){builds++;writeFileSync(join(workspace,p.task.id+".txt"),p.task.objective+" "+builds);return {kind:"ok",model:builder,text:builds===1?"malformed receipt":reply({summary:"Implemented "+p.task.id})};}
+        reviews++;return {kind:"ok",model:reviewer,text:reviews===1?"malformed verdict":reviews===2?reply({pass:false,feedback:"Correct missing edge case"}):reply({pass:true,feedback:"verified"})};
       };
       for(let i=0;i<30&&g.status!=="waiting-ci";i++){
         g=s.get(g.id);await advanceMission(s,g,runner,model);
         if(g.status==="blocked"&&g.mission?.phase==="seal"&&commitFailures===1){expect(g.feedback).toContain("missing Git commit identity");expect(builds).toBe(1);expect(g.mission.checkpointTree).toMatch(/^[0-9a-f]{40}$/);g=s.get(g.id);g.status="queued";g.nextAt=0;s.put(g);continue;}
         expect(g.status,g.feedback).not.toBe("blocked");
       }
-      expect(g.status).toBe("waiting-ci");expect(builds).toBe(2);expect(commitFailures).toBe(3);expect(reviews).toBe(4);expect(checks).toBe(3);expect(pushes).toBe(1);expect(creates).toBe(1);
+      expect(g.status).toBe("waiting-ci");expect(builds).toBe(3);expect(receipts).toBe(1);expect(commitFailures).toBe(4);expect(reviews).toBe(5);expect(checks).toBe(4);expect(agentsSeen).toContain("Patch");expect(agentsSeen.filter(a=>a==="Atlas")).toHaveLength(1);expect(s.history(g.id).some(e=>e.kind==="agent-route"&&String(e.detail).includes("Sentinel -> Relay"))).toBe(true);expect(pushes).toBe(1);expect(creates).toBe(1);
       expect(g.mission?.tasks.map(t=>t.status)).toEqual(["verified","verified"]);
       expect(g.delivery?.sha).toBe(await git(["rev-parse","HEAD"]));
       expect(s.history(g.id).some(e=>e.kind==="review-format-retry")).toBe(true);
