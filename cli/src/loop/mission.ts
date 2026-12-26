@@ -1,7 +1,7 @@
 import type { Goal, Store, Outcome, run } from "./core.js";
 import { parseReview, provider } from "./core.js";
 import { isolatedRun } from "./isolation.js";
-import { validRepository } from "./delivery.js";
+import { validRepository, scanForSecrets } from "./delivery.js";
 
 export type TaskSpec={id:string;objective:string;acceptance:string[];dependsOn:string[]};
 export type Task=TaskSpec&{status:"pending"|"verified";attempts:number;reviewAttempts:number;revision?:string;baseRevision?:string;builder?:string;checks?:string[];feedback?:string};
@@ -27,9 +27,9 @@ export function parsePlan(raw:string):TaskSpec[]|null{
 function commands(g:Goal,runner:Runner){
   return async(args:string[])=>{
     const r=await runner("git",args,g.workspace,120000);
-    if(r.code!==0||r.timedOut||r.output.length>=64000){
+    if(r.code!==0||r.timedOut||r.truncated){
       const command=args[0]==="-c"?"commit":args[0];
-      const diagnosis=/author identity unknown|unable to auto-detect email address|empty ident name/i.test(r.output)?"missing Git commit identity":/gpg|signing failed/i.test(r.output)?"Git commit signing failed":/index\.lock|unable to create.*lock/i.test(r.output)?"Git lock conflict":/permission denied|read-only file system/i.test(r.output)?"Git filesystem permission failure":r.timedOut?"timeout":r.output.length>=64000?"output limit":"unclassified Git error";
+      const diagnosis=/author identity unknown|unable to auto-detect email address|empty ident name/i.test(r.output)?"missing Git commit identity":/gpg|signing failed/i.test(r.output)?"Git commit signing failed":/index\.lock|unable to create.*lock/i.test(r.output)?"Git lock conflict":/permission denied|read-only file system/i.test(r.output)?"Git filesystem permission failure":r.timedOut?"timeout":r.truncated?"output limit":"unclassified Git error";
       throw new Error("Git "+command+" failed (exit "+r.code+"): "+diagnosis);
     }
     return r.output;
@@ -37,7 +37,8 @@ function commands(g:Goal,runner:Runner){
 }
 async function identity(g:Goal,git:ReturnType<typeof commands>){
   const target=g.delivery!;
-  if(!validRepository(target.repo)||!/^forge-loop\/[a-f0-9-]+$/.test(target.branch)||!/^[A-Za-z0-9_./-]+$/.test(target.base)||target.base.startsWith("-"))throw new Error("Invalid mission target.");
+  const baseOk=/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(target.base)&&!target.base.split("/").some(p=>p==="."||p==="..");
+  if(!validRepository(target.repo)||!/^forge-loop\/[a-f0-9-]+$/.test(target.branch)||!baseOk||target.base.startsWith("-"))throw new Error("Invalid mission target.");
   if((await git(["branch","--show-current"])).trim()!==target.branch)throw new Error("Mission branch changed.");
   const origin=(await git(["remote","get-url","origin"])).trim().toLowerCase();
   const allowed=["https://github.com/","git@github.com:","ssh://git@github.com/"].flatMap(p=>[p+target.repo.toLowerCase(),p+target.repo.toLowerCase()+".git"]);
@@ -49,7 +50,7 @@ async function clean(g:Goal,git:ReturnType<typeof commands>,sha:string){
   if((await git(["diff","--cached","--name-only","-z"])).length||(await git(["status","--porcelain","-z","--untracked-files=all","--",".",":(exclude).opencode/skills/**"])).length)throw new Error("Mission working tree changed outside its build stage.");
 }
 const checkpointMessage=(task:Task)=>"Forge task "+task.id+": "+task.objective.replace(/[\r\n]/g," ").slice(0,90);
-async function seal(g:Goal,git:ReturnType<typeof commands>,parent:string,task:Task,persist:()=>void){
+async function seal(g:Goal,git:ReturnType<typeof commands>,parent:string,task:Task,persist:()=>void,runner:Runner){
   await identity(g,git);
   const mission=g.mission!;
   let revision=(await git(["rev-parse","HEAD"])).trim();
@@ -59,6 +60,10 @@ async function seal(g:Goal,git:ReturnType<typeof commands>,parent:string,task:Ta
     const names=(await git(["diff","--cached","--name-only","-z"])).split("\x00").filter(Boolean);
     if(!names.length)throw new Error("No new implementation changes.");
     if(names.some(forbidden))throw new Error("Potential secret or harness file in staged changes.");
+    const diff=await runner("git",["diff","--cached","-U0"],g.workspace,120000);
+    if(diff.code!==0||diff.timedOut||diff.truncated)throw new Error("Could not fully inspect staged changes for secrets; split the change or review it manually.");
+    const secret=scanForSecrets(diff.output);
+    if(secret)throw new Error("Potential secret in staged changes ("+secret+").");
     const tree=(await git(["write-tree"])).trim();
     if(!validSha(tree)||(mission.checkpointTree&&mission.checkpointTree!==tree))throw new Error("Checkpoint staged tree changed after model completion.");
     mission.checkpointTree=tree;persist();
@@ -70,6 +75,7 @@ async function seal(g:Goal,git:ReturnType<typeof commands>,parent:string,task:Ta
   // If the worker crashed after committing, reconcile the exact persisted tree
   // and parent, rather than invoking the builder or accepting arbitrary commits.
   if(!mission.checkpointTree||!validSha(revision)||(await git(["rev-parse","HEAD^"])).trim()!==parent||(await git(["rev-parse","HEAD^{tree}"])).trim()!==mission.checkpointTree||(await git(["log","-1","--format=%s"])).trim()!==message)throw new Error("Unexpected checkpoint identity.");
+  if((await git(["log","-1","--format=%cn <%ce>"])).trim()!=="Forge Loop <forge-loop@users.noreply.github.com>")throw new Error("Unexpected checkpoint committer.");
   await clean(g,git,revision);return revision;
 }
 async function publish(g:Goal,runner:Runner,revision:string){
@@ -77,7 +83,7 @@ async function publish(g:Goal,runner:Runner,revision:string){
   const inspect=async()=>{
     const r=await runner("gh",["pr","view",target.branch,"--repo",target.repo,"--json","url,state,headRefOid,baseRefName,isDraft"],g.workspace,30000);
     if(r.code!==0||r.timedOut)return null;
-    const p=JSON.parse(r.output);
+    const p=JSON.parse(r.stdout??r.output);
     if(p.state!=="OPEN"||p.headRefOid!==revision||p.baseRefName!==target.base||p.isDraft!==false||typeof p.url!=="string"||!p.url.startsWith("https://github.com/"+target.repo+"/pull/"))throw new Error("Existing PR differs from mission checkpoint.");
     return p.url as string;
   };
@@ -87,7 +93,7 @@ async function publish(g:Goal,runner:Runner,revision:string){
   let url=await inspect();
   if(!url){
     await exec("git",["push","origin",revision+":refs/heads/"+target.branch]);
-    try{await exec("gh",["pr","create","--repo",target.repo,"--head",target.branch,"--base",target.base,"--title",g.objective.replace(/[\r\n]/g," ").slice(0,100),"--body","Forge mission "+g.id+". Reviewed checkpoint "+revision+". CI and human merge review required."]);}catch(e){url=await inspect();if(!url)throw e;}
+    try{await exec("gh",["pr","create","--repo",target.repo,"--head",target.branch,"--base",target.base,"--title="+g.objective.replace(/[\r\n]/g," ").slice(0,100),"--body","Forge mission "+g.id+". Reviewed checkpoint "+revision+". CI and human merge review required."]);}catch(e){url=await inspect();if(!url)throw e;}
     url=url??await inspect();
   }
   if(!url)throw new Error("Could not reconcile pull request.");
@@ -104,10 +110,12 @@ export async function advanceMission(s:Store,g:Goal,runner:Runner,call:ModelCall
     const r=await call(role,JSON.stringify(prompt),exclude,readonly,escalate);
     delete m.inflight;
     if(r.kind!=="ok"){g.status=r.kind==="wait"?"waiting-provider":r.kind==="budget"?"waiting-budget":"blocked";g.pauseReason=r.text;if(r.kind==="failed")g.feedback=r.text;g.nextAt=r.kind==="wait"?Date.now()+900000:0;mark(g.status,r.text);}
+    else {g.waitingSince=undefined;g.interrupted=undefined;}
+    if(r.interrupted)g.interrupted=true;
     return r;
   };
   if(g.nextAt>Date.now()||!["queued","running","waiting-provider","delivering"].includes(g.status))return g;
-  if(g.status==="running"&&m.inflight==="model")return stop("Interrupted model call; possible orphan process. Workspace preserved, no automatic model replay.","mission-interrupted");
+  if(g.status==="running"&&m.inflight==="model"){g.interrupted=true;return stop("Interrupted model call; possible orphan process. Workspace preserved, no automatic model replay.","mission-interrupted");}
   try{
     await identity(g,git);
     // Recover the specific pre-seal-phase failure from older workers. The completed
@@ -129,6 +137,7 @@ export async function advanceMission(s:Store,g:Goal,runner:Runner,call:ModelCall
       m.tasks=specs.map(t=>({...t,status:"pending",attempts:0,reviewAttempts:0}));m.phase="build";mark("mission-planned",m.tasks.map(t=>t.id+": "+t.objective).join("; "));return queue();
     }
     if(m.phase==="build"){
+      if(g.attempts >= (g.config.missionMaxAttempts ?? g.config.maxAttempts*8))return stop("Mission attempt ceiling reached.");
       const task=m.tasks.find(t=>t.status==="pending"&&t.dependsOn.every(id=>m.tasks.some(d=>d.id===id&&d.status==="verified")));
       if(!task){if(m.tasks.every(t=>t.status==="verified")){m.phase="final-checks";return queue();}return stop("No eligible task; dependency state invalid.");}
       if(task.attempts>=g.config.maxAttempts)return stop("Task attempt limit reached: "+task.id);
@@ -143,7 +152,7 @@ export async function advanceMission(s:Store,g:Goal,runner:Runner,call:ModelCall
     if(m.phase==="seal"){
       const task=m.tasks.find(t=>t.id===m.active&&t.status==="pending");
       if(!task||!m.parent||m.parent!==m.revision||!task.builder||task.attempts<1)return stop("Invalid pending checkpoint state.");
-      try{task.revision=await seal(g,git,m.parent,task,()=>s.put(g));}catch(e){if(String(e).includes("No new implementation changes.")&&task.attempts<g.config.maxAttempts){task.feedback="No implementation changes. Use edit tools and show evidence.";m.phase="build";delete m.checkpointTree;mark("no-changes",task.feedback);return queue();}return stop(String(e),"checkpoint-blocked");}
+      try{task.revision=await seal(g,git,m.parent,task,()=>s.put(g),runner);}catch(e){if(String(e).includes("No new implementation changes.")&&task.attempts<g.config.maxAttempts){task.feedback="No implementation changes. Use edit tools and show evidence.";m.phase="build";delete m.checkpointTree;mark("no-changes",task.feedback);return queue();}return stop(String(e),"checkpoint-blocked");}
       m.revision=task.revision;task.reviewAttempts=0;m.phase="checks";delete m.checkpointTree;mark("task-checkpoint",task.id+" "+task.revision);return queue();
     }
     if(m.phase==="checks"||m.phase==="final-checks"){

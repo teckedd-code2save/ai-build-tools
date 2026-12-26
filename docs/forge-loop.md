@@ -71,3 +71,30 @@ Strict doctor now also starts the actual OpenCode executable in the same network
 Nested OpenCode workers: CI reproduced a Bun abort with empty procfs, even with a synthetic executable link. When the ordinary Bubblewrap proc mount is denied but the empty-proc probe succeeds, Forge now uses a local Docker worker (node:22.23.3-bookworm) with a private container PID namespace, read-only root, no added capabilities, no new privileges, non-root UID, ephemeral home and no mounted Docker socket. The supervisor alone uses the local Docker daemon. The image is pulled if missing; checks have no network, ordinary model calls use bridge networking. No host procfs bind and no unisolated fallback. Local daemon access is a prerequisite; CI verifies the Docker path and the original private-proc path using a real OpenCode executable and fake model API. Docker is a different isolation backend and requires host compatibility verification.
 
 Checkpoint recovery: successful builder calls enter a durable seal phase before Git mutations. The supervisor commits with an explicit Forge Loop identity, disables hooks and signing only for that commit, persists the staged tree hash and reconciles an already-created commit by exact parent/tree/message. `/resume` retries the checkpoint rather than the builder. Older missions blocked by the specific `Git evidence command failed or exceeded output limit: -c` failure can migrate their completed active build directly to seal. Git errors classify common infrastructure causes without dumping repository content.
+
+## Hardening defaults
+
+The policy may set two optional ceilings. `maxWaitMs` (default 24 hours, minimum one minute)
+bounds how long an objective may sit in `waiting-provider` or `waiting-ci` before it is moved
+to `blocked` / `blocked-ci` with a `wait-timeout` / `ci-timeout` event. `missionMaxAttempts`
+(default `maxAttempts * 8`) bounds a whole mission rather than each task. Both are validated
+by `validateConfig`.
+
+Isolation is selected explicitly. A mission defaults to `strict`; a legacy objective or an
+answer defaults to the unisolated `pilot` path unless the trusted policy sets
+`"isolation": "strict"`. With `strict`, the model, trusted checks and answers all run inside
+the sandbox; the answer workspace is a git-initialised scratch checkout so it can be bound.
+The console still treats a missing bubblewrap as a hard failure rather than falling back.
+
+Delivery is supervised and fail-closed. Commits use an explicit Forge Loop identity with
+repository hooks disabled and signing off, so repository-controlled hooks cannot execute with
+the supervisor's privileges. Staged content is scanned for common key formats and credential
+assignments before a push; a match refuses delivery without echoing the secret. A PR is only
+`pr-verified` when at least one CI check reports `SUCCESS`; an all-skipped rollup stays
+pending. The Docker worker image can be pinned by digest with `FORGE_LOOP_DOCKER_IMAGE`.
+
+The worker writes a heartbeat every 15 seconds. A lock whose heartbeat is older than two
+minutes is treated as stale and may be taken over; `forge loop unlock` clears a lock after an
+operator confirms no worker is running. `forge loop retry` no longer takes the worker lock, so
+it works while the console's detached worker is alive. Goal writes from the console and the
+worker are serialised in a single SQLite transaction.
