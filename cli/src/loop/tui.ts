@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, clearLine, cursorTo } from "node:readline";
@@ -60,7 +60,10 @@ export function workspaceRoot(path:string):string{
   for(;;){if(existsSync(join(dir,".git")))return dir;const parent=dirname(dir);if(parent===dir)return root;dir=parent;}
 }
 export function isEngineeringRequest(text:string):boolean{
-  return /^(?:fix|implement|build|create|develop|refactor|add|remove|update|deploy|merge|test|repair|write)\b/i.test(text.trim()) && /\b(?:app|repo(?:sitory)?|code|bug|function|service|api|test|forge|groundcontrol|feature|branch|pr|deployment|file|component|endpoint|script)\b/i.test(text);
+  const t=text.trim();
+  if(/^(?:what|why|how|when|where|who|which|is|are|was|were|do|does|did|can|could|should|would|will|shall|may|might|am|have|has|had)\b/i.test(t))return false;
+  if(/^(?:fix|implement|build|create|refactor|add|remove|update|deploy|merge|test|repair|write)\b/i.test(t))return true;
+  return /\b(?:app|repo(?:sitory)?|code|bug|function|service|api|test|forge|groundcontrol|feature|branch|pr|deployment|file|component|endpoint|script)\b/i.test(t);
 }
 function workerActive(s:Store):boolean{
   const row=s.db.prepare("SELECT pid FROM worker WHERE id=1").get();
@@ -77,18 +80,23 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
   let repository=process.env.FORGE_LOOP_REPO??"";
   let startingUntil=0,closed=false,busy=false;
   const seen=new Map<string,number>();
-  for(const g of store.list())seen.set(g.id,store.history(g.id).length);
+  for(const g of store.list())seen.set(g.id,store.lastEventId(g.id));
   const rl=createInterface({input:process.stdin,output:process.stdout,terminal:true,prompt:"> "});
   const say=(...lines:string[])=>{for(const line of lines)process.stdout.write(clean(line)+"\n");};
-  const notify=(lines:string[])=>{
-    if(!lines.length||closed)return;
+  let pending:string[]=[];
+  const flush=()=>{
+    if(!pending.length||closed)return;
+    const lines=pending;pending=[];
     if(!busy){clearLine(process.stdout,0);cursorTo(process.stdout,0);}
     say(...lines);
     if(!busy)rl.prompt(true);
   };
+  const notify=(lines:string[])=>{if(!lines.length||closed)return;pending.push(...lines);if(!busy)flush();};
   function startWorker(){
     if(workerActive(store)||Date.now()<startingUntil)return;
-    const log=openSync(join(home,"worker.log"),"a",0o600);
+    const logPath=join(home,"worker.log");
+    try{const size=statSync(logPath).size;if(size>5000000)renameSync(logPath,logPath+".1");}catch{/* no log yet */}
+    const log=openSync(logPath,"a",0o600);
     try{
       const child=spawn(process.execPath,[process.argv[1],"loop","start"],{
         cwd:process.cwd(),env:{...process.env,FORGE_LOOP_HOME:home},detached:true,stdio:["ignore",log,log]
@@ -120,11 +128,11 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     if(busy)return;
     const lines:string[]=[];
     for(const g of store.list()){
-      const events=store.history(g.id);
-      const n=seen.get(g.id)??0;
-      for(const e of events.slice(n))lines.push("["+short(g.id)+"] "+String(e.kind)+"  "+String(e.detail));
-      if(events.slice(n).some(e=>e.kind==="answered")&&g.answer)lines.push(...g.answer.split("\n"));
-      seen.set(g.id,events.length);
+      const events=store.eventsSince(g.id,seen.get(g.id)??0);
+      if(!events.length)continue;
+      for(const e of events)lines.push("["+short(g.id)+"] "+String(e.kind)+"  "+String(e.detail));
+      if(events.some(e=>e.kind==="answered")&&g.answer)lines.push(...g.answer.split("\n"));
+      seen.set(g.id,Math.max(...events.map(e=>Number(e.id))));
     }
     notify(lines);
   }
@@ -148,6 +156,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     if(!text.trim())throw new Error("Enter a question.");
     if(!existsSync(policy))await setupPilot();
     const scratch=join(home,"research");mkdirSync(scratch,{recursive:true,mode:0o700});
+    if(!existsSync(join(scratch,".git"))){const init=await run("git",["init","-b","main"],scratch,15000);if(init.code!==0||init.timedOut)throw new Error("Could not prepare the isolated answer workspace.");}
     await ensureWorker();const g=submitAnswer(store,text,scratch,policy);say("["+short(g.id)+"] Asking model...");startWorker();
   }
   async function engineering(text:string,planned=false){
@@ -164,7 +173,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       const prepared=await prepareRepository(repository,home);
       root=prepared.workspace;target=prepared.target;
       if(planned&&cfg.isolation!=="pilot")await isolationProbe(run,root);
-      const setup=cfg.setup??(existsSync(join(root,"cli","package-lock.json"))?[["npm","--prefix","cli","ci"]]:existsSync(join(root,"package-lock.json"))?[["npm","ci"]]:[]);
+      const setup=cfg.setup??(existsSync(join(root,"cli","package-lock.json"))?[["npm","--prefix","cli","ci","--ignore-scripts"]]:existsSync(join(root,"package-lock.json"))?[["npm","ci","--ignore-scripts"]]:[]);
       for(const [cmd,...args] of setup){const installed=planned&&cfg.isolation!=="pilot"?await isolatedRun(run,cmd,args,root,300000,{network:true}):await run(cmd,args,root,300000);if(installed.code!==0||installed.timedOut)throw new Error("Trusted setup failed: "+cmd);}
       if(planned&&cfg.isolation==="pilot")say("WARNING: unisolated pilot; not trusted for serious workloads.");
     }else if(process.argv[1]&&realpathSync(process.argv[1]).startsWith(root+"/"))throw new Error("Select /repo owner/name for delivery or /workspace for an isolated local checkout.");
@@ -201,7 +210,9 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
         if(!url)throw new Error("Use /connect gc https://your-groundcontrol-domain/mcp.");
         mcp[server]={type:"remote",url:remoteEndpoint(url),enabled:true};
         mkdirSync(root,{recursive:true,mode:0o700});
-        writeFileSync(path,JSON.stringify({...existing,mcp},null,2)+"\n",{mode:0o600});
+        const tmp=path+"."+process.pid+".tmp";
+        writeFileSync(tmp,JSON.stringify({...existing,mcp},null,2)+"\n",{mode:0o600});
+        renameSync(tmp,path);
       }
       if(server!=="context7")await interactive("opencode",["mcp","auth",server]);
       const check=await run("opencode",["mcp","list"],home,15000);
@@ -222,12 +233,12 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
       case "goal": await engineering(a,Boolean(repository));break;
       case "mission": await engineering(a,true);break;
       case "doctor": await isolationProbe(run,workspaceRoot(workspace));say("Strict isolation probe passed for this checkout. Provider and deployment grants require separate checks.");break;
-      case "resume": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /resume <id>.");const g=matches[0];if(!g.mission||!["waiting-budget","waiting-provider","blocked"].includes(g.status)||g.mission.inflight==="model"||g.feedback.includes("Interrupted model call"))throw new Error("Only checkpointed paused missions can resume; interrupted model calls need reconciliation.");await ensureWorker();if(g.status==="waiting-budget"){const updated=loadPolicy();if(JSON.stringify({...updated,monthlyUsd:g.config.monthlyUsd,objectiveUsd:g.config.objectiveUsd})!==JSON.stringify(g.config))throw new Error("Only budget limits may change for a paused mission; other policy changes require a new objective.");g.config=updated;}g.status="queued";g.nextAt=0;store.put(g);store.event(g,"resume-requested","Resume current stage; preserve completed tasks and spend.");say("Resumed "+short(g.id)+" at "+g.mission.phase);break;}
+      case "resume": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /resume <id>.");await ensureWorker();const g=store.update(matches[0].id,current=>{if(!current.mission||["waiting-budget","waiting-provider","blocked"].includes(current.status)||current.mission.inflight==="model"||current.interrupted===true)throw new Error("Only checkpointed paused missions can resume; interrupted model calls need reconciliation.");if(current.status==="waiting-budget"){const updated=loadPolicy();if(JSON.stringify({...updated,monthlyUsd:current.config.monthlyUsd,objectiveUsd:current.config.objectiveUsd})!==JSON.stringify(current.config))throw new Error("Only budget limits may change for a paused mission; other policy changes require a new objective.");current.config=updated;}current.status="queued";current.nextAt=0;current.waitingSince=undefined;});store.event(g,"resume-requested","Resume current stage; preserve completed tasks and spend.");say("Resumed "+short(g.id)+" at "+(g.mission?.phase??"unknown"));break;}
       case "ask": await ask(a);break;
       case "result": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.filter(g=>g.answer).slice(0,1);if(matches.length!==1)throw new Error("Select an objective ID using /status.");say(...(matches[0].answer??"No response available.").split("\n"));break;}
       case "help": say(...helpText.split("\n"));break;
       case "status": {const goals=store.list();say("Runtime: "+runtimeId().slice(0,12)+"; worker: "+(workerActive(store)?store.workerRuntime()===runtimeId()?"matching":"outdated":"stopped"),...(goals.length?goals.map(g=>short(g.id)+"  "+g.status+"  "+g.objective+(g.delivery?.pr?"  "+g.delivery.pr:"")):["No objectives."]));break;}
-      case "deliver-draft": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /deliver-draft <objective ID>.");await ensureWorker();requestDraftDelivery(store,matches[0]);say("Draft recovery queued. Existing changes and local checks only; no model calls.");startWorker();break;}
+      case "deliver-draft": {const matches=a?store.list().filter(g=>g.id.startsWith(a)):[];if(matches.length!==1)throw new Error("Use /deliver-draft <objective ID>.");await ensureWorker();const g=store.update(matches[0].id,current=>requestDraftDelivery(store,current));say("Draft recovery queued for "+short(g.id)+". Existing changes and local checks only; no model calls.");startWorker();break;}
       case "inspect": {const goals=store.list().sort((a,b)=>b.created-a.created);const matches=a?goals.filter(g=>g.id.startsWith(a)):goals.slice(0,1);if(matches.length!==1)throw new Error("Select an unambiguous objective ID using /status.");const g=matches[0];say(short(g.id)+" "+g.status,"Workspace: "+g.workspace,"Attempts: "+g.attempts+"/"+g.config.maxAttempts,...(g.mission?["Phase: "+g.mission.phase,...g.mission.tasks.map(t=>t.id+" "+t.status+" "+t.objective+(t.revision?" @"+t.revision.slice(0,12):""))]:[]),...(g.feedback||"No feedback recorded.").split("\n"));break;}
       case "restart": {
         if(store.list().some(g=>["queued","running","delivering","waiting-provider","waiting-ci"].includes(g.status)))throw new Error("Worker has outstanding active work; restart only when idle.");
@@ -256,7 +267,7 @@ export async function launchTui(options:{workspace?:string;config?:string}={}):P
     for await(const line of rl){
       busy=true;
       try{await handle(line);}catch(e){say("Error: "+(e instanceof Error?e.message:String(e)));}
-      finally{busy=false;}
+      finally{busy=false;flush();}
       if(closed)break;
       rl.prompt();
     }

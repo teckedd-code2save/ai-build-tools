@@ -69,7 +69,12 @@ function workspacePath(workspace:string){
   if(root==="/"||root===homedir())throw new Error("Unsafe workspace root.");
   return root;
 }
-const dockerImage="node:22.23.3-bookworm";
+// Pin by digest in production via FORGE_LOOP_DOCKER_IMAGE (e.g. node@sha256:...).
+export function dockerImage():string{
+  const value=process.env.FORGE_LOOP_DOCKER_IMAGE??"node:22.23.3-bookworm";
+  if(!/^[A-Za-z0-9][A-Za-z0-9._\/:@-]{0,200}$/.test(value))throw new Error("Invalid FORGE_LOOP_DOCKER_IMAGE.");
+  return value;
+}
 const dockerSocket=["--host","unix:///var/run/docker.sock"];
 export function dockerSandboxArgs(workspace:string,scratch:string,command:string,args:string[],opts:{network:boolean;readonly:boolean;opencode?:string;fixture?:boolean;uid:number;gid:number;name:string}):string[]{
   const mount=(source:string,target:string,readonly=false)=>{
@@ -79,7 +84,7 @@ export function dockerSandboxArgs(workspace:string,scratch:string,command:string
   const out=[...dockerSocket,"run","--rm","--init","--name",opts.name,"--label","forge.isolated=true","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges:true","--pids-limit","512","--user",opts.uid+":"+opts.gid,"--network",opts.fixture?"host":opts.network?"bridge":"none","--tmpfs","/tmp:rw,nosuid,nodev,mode=1777","--workdir","/workspace","--mount",mount(workspace,"/workspace",opts.readonly),"--mount",mount(join(workspace,".git"),"/workspace/.git",true),"--mount",mount(scratch,"/home/forge")];
   if(opts.opencode)out.push("--mount",mount(opts.opencode,"/forge-bin/opencode",true));
   for(const pair of ["HOME=/home/forge","XDG_DATA_HOME=/home/forge/.local/share","XDG_CONFIG_HOME=/home/forge/.config","XDG_CACHE_HOME=/home/forge/.cache","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","CI=1","LANG=C.UTF-8","TMPDIR=/tmp","OPENCODE_DISABLE_PROJECT_CONFIG=1","OPENCODE_DISABLE_AUTOUPDATE=1","PATH=/forge-bin:/usr/local/bin:/usr/bin:/bin"])out.push("--env",pair);
-  return out.concat("--entrypoint",opts.opencode?"/forge-bin/opencode":command,dockerImage,...args);
+  return out.concat("--entrypoint",opts.opencode?"/forge-bin/opencode":command,dockerImage(),...args);
 }
 async function dockerRun(runner:typeof run,root:string,scratch:string,command:string,args:string[],timeout:number,opts:{network:boolean;readonly:boolean;opencode?:string;fixture?:boolean}):Promise<RunResult>{
   // A restricted host cannot supply Bun with procfs via bubblewrap. Docker provides
@@ -88,9 +93,10 @@ async function dockerRun(runner:typeof run,root:string,scratch:string,command:st
   const docker=executable("docker"),uid=process.getuid?.(),gid=process.getgid?.();
   if(uid===undefined||gid===undefined||uid===0)throw new Error("Docker worker requires a non-root supervisor UID.");
   const name="forge-"+scratch.split("/").pop()!;
-  const image=await runner(docker,[...dockerSocket,"image","inspect",dockerImage],root,15000);
+  const imageName=dockerImage();
+  const image=await runner(docker,[...dockerSocket,"image","inspect",imageName],root,15000);
   if(image.code!==0){
-    const pull=await runner(docker,[...dockerSocket,"pull",dockerImage],root,180000);
+    const pull=await runner(docker,[...dockerSocket,"pull",imageName],root,180000);
     if(pull.code!==0||pull.timedOut)throw new Error("Local Docker image unavailable: "+runtimeDiagnostic(pull));
   }
   const argv=dockerSandboxArgs(root,scratch,command,args,{...opts,uid,gid,name});
